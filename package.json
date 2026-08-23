@@ -8,6 +8,8 @@
     "predev": "cargo build --manifest-path rust-backend/Cargo.toml",
     "dev": "concurrently -k \"tsc -p tsconfig.node.json --watch\" \"vite --host 127.0.0.1\" \"wait-on http://127.0.0.1:5173 dist-electron/electron/main.js && electron .\"",
     "build": "tsc -p tsconfig.node.json && vite build",
+    "sync:students": "node scripts/sync-schaledb-students-v2.mjs",
+    "report:ns-timing": "node scripts/generate-ns-timing-catalog.mjs",
     "predist": "cargo build --release --manifest-path rust-backend/Cargo.toml",
     "dist": "npm run build && electron-builder --win portable",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.node.json --noEmit",

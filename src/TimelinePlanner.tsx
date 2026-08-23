@@ -1,5 +1,17 @@
 import { Download, Eye, FileDown, RotateCcw, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  defaultCostTrackSettings,
+  normalizeCostTrackSettings,
+  TimelineCostTracks,
+  type CostTrackEntry,
+  type CostTrackSettings,
+  type TimelineStudentBuild,
+  normalizeStudentBuilds,
+  validateCostTrackPhase,
+  formatCountdown,
+  resolveEntrySecond
+} from "./TimelineCostTracks";
 import type { MacroApi } from "./types";
 
 type TriggerType = "time" | "cost" | "chain";
@@ -16,6 +28,12 @@ interface TimelineEntry {
   cardIndex?: number;
   playMode?: PlayMode;
   copyTargetIndex?: number;
+  effectTargetIndex?: number;
+  costConditionCount?: number;
+  extraCostSpent?: number;
+  timelineSecond?: number;
+  costSpent?: number;
+  effectDurationSeconds?: number;
 }
 
 interface PhaseState {
@@ -35,6 +53,8 @@ interface PhaseState {
   playMode: PlayMode;
   copyTargetIndex: number;
   sendTargetIndex: number;
+  costTrackSettings: CostTrackSettings;
+  studentBuilds: TimelineStudentBuild[];
 }
 
 const triggerLabels: Record<TriggerType, string> = { time: "时间", cost: "费用", chain: "衔接" };
@@ -83,7 +103,9 @@ function createPhase(title: string, students = emptyStudents): PhaseState {
     defaultNote: "",
     playMode: "normal",
     copyTargetIndex: 0,
-    sendTargetIndex: 0
+    sendTargetIndex: 0,
+    costTrackSettings: { ...defaultCostTrackSettings },
+    studentBuilds: normalizeStudentBuilds(undefined, phaseBase.students)
   };
 }
 
@@ -98,14 +120,24 @@ function normalizePhase(raw: Partial<PhaseState>, index: number): PhaseState {
     selectedCards: Array.isArray(raw.selectedCards) ? raw.selectedCards.filter((item) => Number.isInteger(item)) : [],
     deckOrder: Array.isArray(raw.deckOrder) ? raw.deckOrder.filter((item) => Number.isInteger(item)) : [],
     copiedCards: raw.copiedCards && typeof raw.copiedCards === "object" ? raw.copiedCards as Record<number, string> : {},
-    entries: Array.isArray(raw.entries) ? raw.entries : [],
+    entries: Array.isArray(raw.entries) ? raw.entries.map((entry) => ({
+      ...entry,
+      timelineSecond: Number.isFinite(Number(entry.timelineSecond)) ? Number(entry.timelineSecond) : undefined,
+      costSpent: Number.isFinite(Number(entry.costSpent)) ? Number(entry.costSpent) : undefined,
+      effectDurationSeconds: Number.isFinite(Number(entry.effectDurationSeconds)) ? Number(entry.effectDurationSeconds) : undefined,
+      effectTargetIndex: Number.isInteger(entry.effectTargetIndex) ? entry.effectTargetIndex : undefined,
+      costConditionCount: Number.isFinite(Number(entry.costConditionCount)) ? Number(entry.costConditionCount) : undefined,
+      extraCostSpent: Number.isFinite(Number(entry.extraCostSpent)) ? Number(entry.extraCostSpent) : undefined
+    })) : [],
     defaultTrigger: raw.defaultTrigger === "time" || raw.defaultTrigger === "chain" || raw.defaultTrigger === "cost" ? raw.defaultTrigger : "cost",
     defaultTriggerValue: String(raw.defaultTriggerValue || ""),
     defaultTarget: String(raw.defaultTarget || ""),
     defaultNote: String(raw.defaultNote || ""),
     playMode: raw.playMode === "lock" || raw.playMode === "copy" || raw.playMode === "normal" ? raw.playMode : "normal",
     copyTargetIndex: Number.isInteger(raw.copyTargetIndex) ? raw.copyTargetIndex! : 0,
-    sendTargetIndex: Number.isInteger(raw.sendTargetIndex) ? raw.sendTargetIndex! : 0
+    sendTargetIndex: Number.isInteger(raw.sendTargetIndex) ? raw.sendTargetIndex! : 0,
+    costTrackSettings: normalizeCostTrackSettings(raw.costTrackSettings),
+    studentBuilds: normalizeStudentBuilds(raw.studentBuilds, students)
   };
 }
 
@@ -304,10 +336,14 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
   const [draftTimelineFileName, setDraftTimelineFileName] = useState("总力战轴");
   const [phases, setPhases] = useState<PhaseState[]>([createPhase("P1", defaultStudents)]);
   const [activePhaseIndex, setActivePhaseIndex] = useState(0);
+  const [timelineViewMode, setTimelineViewMode] = useState<"editor" | "tracks">("editor");
+  const [clipPhases, setClipPhases] = useState<PhaseState[]>([createPhase("P1", defaultStudents)]);
+  const [activeClipPhaseIndex, setActiveClipPhaseIndex] = useState(0);
   const [saveState, setSaveState] = useState("等待自动保存");
   const autoSaveReady = useRef(false);
 
   const activePhase = phases[activePhaseIndex] ?? phases[0];
+  const activeClipPhase = clipPhases[activeClipPhaseIndex] ?? clipPhases[0];
   const roster = activeIndexes(activePhase);
   const requiredSelectionCount = Math.min(5, roster.length);
   const previewOrder = initialOrderFromSelection(activePhase);
@@ -320,6 +356,7 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
 
   const timelineText = useMemo(() => formatTimelineText(title, phases), [phases, title]);
   const timelinePayload = useMemo(() => ({ schema: "bamt.timeline.v1", title, fileName: timelineFileName, phases, activePhaseIndex, updatedAt: new Date().toISOString() }), [activePhaseIndex, phases, timelineFileName, title]);
+  const clipTimelinePayload = useMemo(() => ({ schema: "bamt.clip-timeline.v1", title, sourceFileName: timelineFileName, phases: clipPhases, activePhaseIndex: activeClipPhaseIndex, updatedAt: new Date().toISOString() }), [activeClipPhaseIndex, clipPhases, timelineFileName, title]);
 
   useEffect(() => {
     if (!autoSaveReady.current) {
@@ -333,6 +370,16 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
     }, 450);
     return () => window.clearTimeout(timer);
   }, [api, timelineFileName, timelinePayload, title]);
+
+  useEffect(() => {
+    if (timelineViewMode !== "tracks") return;
+    const timer = window.setTimeout(() => {
+      void api.saveTimelineFile(safeFileName(timelineFileName || title) + ".clip.json", clipTimelinePayload)
+        .then((result) => setSaveState(result.message))
+        .catch((error) => setSaveState("剪辑轴保存失败：" + String(error instanceof Error ? error.message : error)));
+    }, 450);
+    return () => window.clearTimeout(timer);
+  }, [api, clipTimelinePayload, timelineFileName, timelineViewMode, title]);
 
   function patchPhase(index: number, patch: Partial<PhaseState>) {
     setPhases((current) => current.map((phase, phaseIndex) => phaseIndex === index ? { ...phase, ...patch } : phase));
@@ -359,6 +406,7 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
     setDraftTimelineFileName(nextName);
     setPhases([nextPhase]);
     setActivePhaseIndex(0);
+    setTimelineViewMode("editor");
     autoSaveReady.current = true;
     void api.saveTimelineFile(nextName + ".json", { schema: "bamt.timeline.v1", title: nextName, fileName: nextName, phases: [nextPhase], activePhaseIndex: 0, updatedAt: new Date().toISOString() })
       .then((result) => setSaveState(result.message))
@@ -390,6 +438,7 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
     setDraftTimelineFileName(nextFileName);
     setPhases(importedPhases);
     setActivePhaseIndex(Math.max(0, Math.min(Number(data.activePhaseIndex || 0), importedPhases.length - 1)));
+    setTimelineViewMode("editor");
     pushLog("已打开排轴文件：" + file.name);
   }
 
@@ -529,6 +578,134 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
     }));
   }
 
+  function patchClipPhase(index: number, patch: Partial<PhaseState>) {
+    setClipPhases((current) => current.map((phase, phaseIndex) => phaseIndex === index ? { ...phase, ...patch } : phase));
+  }
+
+  function updateActiveClipPhase(updater: (phase: PhaseState) => PhaseState) {
+    setClipPhases((current) => current.map((phase, index) => index === activeClipPhaseIndex ? updater(phase) : phase));
+  }
+
+  function traditionalPhaseToClip(phase: PhaseState, index: number): PhaseState {
+    const builds = normalizeStudentBuilds(phase.studentBuilds, phase.students);
+    const settings = normalizeCostTrackSettings(phase.costTrackSettings);
+    const entries = phase.entries.map((entry) => {
+      const cardIndex = entryStudentIndex(phase, entry);
+      const second = resolveEntrySecond(entry, settings.durationSeconds);
+      return {
+        ...entry,
+        id: uid("clip-entry"),
+        timelineSecond: second ?? undefined,
+        costSpent: entry.kind === "play" && cardIndex >= 0 ? builds[cardIndex]?.exCost ?? entry.costSpent ?? 0 : entry.costSpent,
+        effectDurationSeconds: entry.kind === "play" && cardIndex >= 0 ? builds[cardIndex]?.exDurationSeconds ?? entry.effectDurationSeconds ?? 1 : entry.effectDurationSeconds
+      };
+    });
+    return {
+      ...normalizePhase(phase, index),
+      id: uid("clip-phase"),
+      entries,
+      costTrackSettings: settings,
+      studentBuilds: builds.map((build) => ({ ...build, skills: { ns: { ...build.skills.ns }, ps: { ...build.skills.ps }, ss: { ...build.skills.ss } } }))
+    };
+  }
+
+  function createClipFromTraditional(sourcePhases = phases) {
+    const converted = sourcePhases.map(traditionalPhaseToClip);
+    setClipPhases(converted.length > 0 ? converted : [createPhase("P1", defaultStudents)]);
+    setActiveClipPhaseIndex(0);
+    setTimelineViewMode("tracks");
+    pushLog(`已从传统轴创建独立剪辑草稿，共 ${converted.length} 个 P；后续修改不会影响传统轴`);
+  }
+
+  function importTraditionalJsonToClip() {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".json,application/json";
+    input.onchange = async () => {
+      const file = input.files?.[0];
+      if (!file) return;
+      const data = JSON.parse(await file.text());
+      const imported = Array.isArray(data.phases) && data.phases.length > 0
+        ? data.phases.map((phase: Partial<PhaseState>, index: number) => normalizePhase(phase, index))
+        : [];
+      if (imported.length === 0) {
+        pushLog("导入失败：这个 JSON 中没有传统排轴 phases 数据");
+        return;
+      }
+      createClipFromTraditional(imported);
+      pushLog("已导入传统排轴 JSON 并创建独立剪辑轴：" + file.name);
+    };
+    input.click();
+  }
+
+  function patchTrackEntry(id: string, patch: Partial<CostTrackEntry>) {
+    updateActiveClipPhase((phase) => ({
+      ...phase,
+      entries: phase.entries.map((entry) => entry.id === id ? { ...entry, ...patch } : entry)
+    }));
+  }
+
+  function createTrackEntry(cardIndex: number, timelineSecond: number, costSpent: number, effectDurationSeconds: number, playMode: CostTrackEntry["playMode"] = "normal", copyTargetIndex?: number, cardLabel?: string, effectTargetIndex?: number) {
+    updateActiveClipPhase((phase) => ({
+      ...phase,
+      entries: [...phase.entries, {
+        id: uid("entry"),
+        triggerType: "time",
+        triggerValue: formatCountdown(normalizeCostTrackSettings(phase.costTrackSettings).durationSeconds - timelineSecond),
+        card: cardLabel || cardFromIndex(phase, cardIndex),
+        target: "",
+        note: "",
+        kind: "play",
+        cardIndex,
+        playMode,
+        copyTargetIndex,
+        effectTargetIndex,
+        timelineSecond,
+        costSpent,
+        effectDurationSeconds
+      }]
+    }));
+  }
+
+  function sortTrackEntries() {
+    updateActiveClipPhase((phase) => ({
+      ...phase,
+      entries: [...phase.entries].sort((left, right) => {
+        const leftSecond = Number.isFinite(left.timelineSecond) ? Number(left.timelineSecond) : Number.POSITIVE_INFINITY;
+        const rightSecond = Number.isFinite(right.timelineSecond) ? Number(right.timelineSecond) : Number.POSITIVE_INFINITY;
+        return leftSecond - rightSecond;
+      })
+    }));
+  }
+
+  function changeClipDeckOrder(selectedCards: number[], deckOrder: number[]) {
+    updateActiveClipPhase((phase) => ({ ...phase, selectedCards, deckOrder }));
+  }
+
+  function createTrackMarker(kind: "transition" | "retreat" | "death", timelineSecond: number, cardIndex?: number) {
+    updateActiveClipPhase((phase) => ({
+      ...phase,
+      entries: [...phase.entries, {
+        id: uid(kind),
+        triggerType: "time",
+        triggerValue: formatCountdown(normalizeCostTrackSettings(phase.costTrackSettings).durationSeconds - timelineSecond),
+        card: kind === "death" && cardIndex !== undefined ? cardFromIndex(phase, cardIndex) : "",
+        target: kind === "death" && cardIndex !== undefined ? String(cardIndex) : "",
+        note: "",
+        kind,
+        cardIndex,
+        timelineSecond
+      }]
+    }));
+  }
+
+  function deleteTrackEntry(id: string) {
+    updateActiveClipPhase((phase) => ({
+      ...phase,
+      entries: phase.entries.filter((entry) => entry.id !== id)
+    }));
+  }
+
   function deleteEntry(id: string) {
     updateActivePhase((phase) => ({
       ...phase,
@@ -558,19 +735,37 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
     pushLog("已打开预览窗口");
   }
 
+  function canExportFinishedTrack() {
+    if (timelineViewMode !== "tracks") return true;
+    const invalid = clipPhases
+      .map((phase) => ({ title: phase.title, result: validateCostTrackPhase(phase) }))
+      .filter((item) => !item.result.valid);
+    if (invalid.length === 0) return true;
+    const summary = invalid.map((item) => `${item.title} ${item.result.issues.filter((issue) => issue.severity === "error").length} 项`).join("，");
+    pushLog(`轨道模式尚不能成轴：${summary}。JSON 草稿仍会自动保存。`);
+    return false;
+  }
+
   function exportTxt() {
+    if (!canExportFinishedTrack()) return;
     download(filenameBase + ".txt", timelineText, "text/plain");
     pushLog("已导出排轴 TXT");
   }
 
   function exportMd() {
+    if (!canExportFinishedTrack()) return;
     download(filenameBase + ".md", "\\x60\\x60\\x60text\n" + timelineText + "\\x60\\x60\\x60\n", "text/markdown");
     pushLog("已导出排轴 MD");
   }
 
   function exportJson() {
+    if (timelineViewMode === "tracks") {
+      download(filenameBase + ".clip.json", JSON.stringify(clipTimelinePayload, null, 2), "application/json");
+      pushLog("已导出独立剪辑轴 JSON");
+      return;
+    }
     download(filenameBase + ".json", JSON.stringify({ title, phases, activePhaseIndex }, null, 2), "application/json");
-    pushLog("已导出排轴 JSON");
+    pushLog("已导出传统排轴 JSON");
   }
 
   function importJson() {
@@ -592,6 +787,7 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
       setDraftTimelineFileName(nextFileName);
       setPhases(importedPhases);
       setActivePhaseIndex(Math.max(0, Math.min(Number(data.activePhaseIndex || 0), importedPhases.length - 1)));
+      setTimelineViewMode("editor");
       pushLog("已导入排轴 JSON");
     };
     input.click();
@@ -619,8 +815,8 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
           <label>文件名<div className="capture-field timeline-file-field"><input value={draftTimelineFileName} onChange={(event) => setDraftTimelineFileName(event.target.value)} /><button className="timeline-confirm-button" onClick={confirmTimelineFileName}>确认文件名</button></div></label>
           <label>轴名称<input value={title} onChange={(event) => setTitle(event.target.value)} /></label>
           <p className="hint autosave-hint">{saveState}；保存目录：data/timelines</p>
-          <label>当前 P 名称<input value={activePhase.title} onChange={(event) => patchPhase(activePhaseIndex, { title: event.target.value || "P" + (activePhaseIndex + 1) })} /></label>
-          <div className="team-tabs phase-tabs">
+          {timelineViewMode === "editor" && <label>当前 P 名称<input value={activePhase.title} onChange={(event) => patchPhase(activePhaseIndex, { title: event.target.value || "P" + (activePhaseIndex + 1) })} /></label>}
+          {timelineViewMode === "editor" && <div className="team-tabs phase-tabs">
             {phases.map((phase, index) => (
               <span className="team-tab-item" key={phase.id}>
                 <button className={index === activePhaseIndex ? "active" : ""} onClick={() => switchPhase(index)}>{phase.title || "P" + (index + 1)}</button>
@@ -629,11 +825,42 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
             ))}
             <button onClick={addPhase}>新增 P{phases.length + 1}</button>
             <button onClick={addRetreatPhase}>当前 P 撤退并新建</button>
+          </div>}
+          <div className="timeline-view-switch" role="tablist" aria-label="排轴编辑模式">
+            <button className={timelineViewMode === "editor" ? "active" : ""} onClick={() => setTimelineViewMode("editor")}>传统编辑</button>
+            <button className={timelineViewMode === "tracks" ? "active" : ""} onClick={() => setTimelineViewMode("tracks")}>时间费用轨道</button>
           </div>
         </div>
       </div>
 
-      <div className="timeline-workbench phase-workbench">
+      {timelineViewMode === "tracks" ? (
+        <div className="clip-editor-shell">
+          <div className="clip-document-bar">
+            <div>
+              <strong>独立剪辑轴</strong>
+              <span>与传统编辑器分开保存为 <code>*.clip.json</code></span>
+            </div>
+            <div className="clip-import-actions">
+              <button className="capture" onClick={() => createClipFromTraditional()}>从当前传统轴创建</button>
+              <button className="capture" onClick={importTraditionalJsonToClip}><FileDown size={16} />导入传统 JSON</button>
+            </div>
+          </div>
+          <div className="team-tabs clip-phase-tabs">
+            {clipPhases.map((phase, index) => <button key={phase.id} className={index === activeClipPhaseIndex ? "active" : ""} onClick={() => setActiveClipPhaseIndex(index)}>{phase.title || `P${index + 1}`}</button>)}
+          </div>
+          <TimelineCostTracks
+          phase={activeClipPhase}
+          onSettingsChange={(costTrackSettings) => patchClipPhase(activeClipPhaseIndex, { costTrackSettings })}
+          onEntryChange={patchTrackEntry}
+          onEntryCreate={createTrackEntry}
+          onSortEntries={sortTrackEntries}
+          onStudentBuildsChange={(studentBuilds) => patchClipPhase(activeClipPhaseIndex, { studentBuilds, students: studentBuilds.map((build) => build.name) })}
+          onDeckOrderChange={changeClipDeckOrder}
+          onMarkerCreate={createTrackMarker}
+          onEntryDelete={deleteTrackEntry}
+        />
+        </div>
+      ) : <div className="timeline-workbench phase-workbench">
         <div className="glass-card timeline-write-panel phase-editor-panel">
           <section className="timeline-block phase-roster-block">
             <div className="section-title">
@@ -746,7 +973,7 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
             ))}
           </section>
         </div>
-      </div>
+      </div>}
     </section>
   );
 }
