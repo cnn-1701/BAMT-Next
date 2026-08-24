@@ -645,7 +645,7 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
     }));
   }
 
-  function createTrackEntry(cardIndex: number, timelineSecond: number, costSpent: number, effectDurationSeconds: number, playMode: CostTrackEntry["playMode"] = "normal", copyTargetIndex?: number, cardLabel?: string, effectTargetIndex?: number) {
+  function createTrackEntry(cardIndex: number, timelineSecond: number, costSpent: number, effectDurationSeconds: number, playMode: CostTrackEntry["playMode"] = "normal", copyTargetIndex?: number, cardLabel?: string, effectTargetIndex?: number, exActionKey?: string) {
     updateActiveClipPhase((phase) => ({
       ...phase,
       entries: [...phase.entries, {
@@ -660,6 +660,7 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
         playMode,
         copyTargetIndex,
         effectTargetIndex,
+        exActionKey,
         timelineSecond,
         costSpent,
         effectDurationSeconds
