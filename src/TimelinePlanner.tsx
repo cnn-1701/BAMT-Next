@@ -2,6 +2,7 @@ import { Download, Eye, FileDown, RotateCcw, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   defaultCostTrackSettings,
+  createStudentBuild,
   normalizeCostTrackSettings,
   TimelineCostTracks,
   type CostTrackEntry,
@@ -26,9 +27,11 @@ interface TimelineEntry {
   note: string;
   kind?: "play" | "transition" | "retreat" | "death";
   cardIndex?: number;
+  skillSourceIndex?: number;
   playMode?: PlayMode;
   copyTargetIndex?: number;
   effectTargetIndex?: number;
+  effectTargetIndexes?: number[];
   costConditionCount?: number;
   extraCostSpent?: number;
   timelineSecond?: number;
@@ -40,6 +43,7 @@ interface PhaseState {
   id: string;
   title: string;
   students: string[];
+  rosterSize: number;
   training: string;
   refs: string;
   selectedCards: number[];
@@ -60,6 +64,7 @@ interface PhaseState {
 const triggerLabels: Record<TriggerType, string> = { time: "时间", cost: "费用", chain: "衔接" };
 const playModeLabels: Record<PlayMode, string> = { normal: "普通沉底", lock: "锁牌留位", copy: "复制留位" };
 const emptyStudents = ["", "", "", "", "", ""];
+const singleStudent = ["角色1", "", "", "", "", ""];
 const defaultStudents = ["角色1", "角色2", "角色3", "角色4", "角色5", "角色6"];
 
 function uid(prefix: string) {
@@ -79,18 +84,55 @@ function activeIndexes(phase: Pick<PhaseState, "students">) {
   return phase.students.map((name, index) => ({ name: name.trim(), index })).filter((item) => item.name).map((item) => item.index);
 }
 
+function resizePhaseRoster(phase: PhaseState, requestedSize: number): PhaseState {
+  const size = Math.max(1, Math.min(6, Math.round(requestedSize)));
+  const previousBuilds = normalizeStudentBuilds(phase.studentBuilds, phase.students);
+  const students = Array.from({ length: 6 }, (_, index) => index < size
+    ? phase.students[index]?.trim() || `角色${index + 1}`
+    : "");
+  const studentBuilds = previousBuilds.map((build, index) => index < size
+    ? { ...build, name: students[index] }
+    : createStudentBuild("", index));
+  const entries = phase.entries
+    .filter((entry) => !Number.isInteger(entry.cardIndex) || entry.cardIndex! < size)
+    .map((entry) => ({
+      ...entry,
+      copyTargetIndex: Number.isInteger(entry.copyTargetIndex) && entry.copyTargetIndex! < size ? entry.copyTargetIndex : undefined,
+      skillSourceIndex: Number.isInteger(entry.skillSourceIndex) && entry.skillSourceIndex! < size ? entry.skillSourceIndex : undefined,
+      effectTargetIndex: Number.isInteger(entry.effectTargetIndex) && entry.effectTargetIndex! < size ? entry.effectTargetIndex : undefined
+    }));
+
+  return {
+    ...phase,
+    students,
+    rosterSize: size,
+    studentBuilds,
+    selectedCards: [],
+    deckOrder: [],
+    copiedCards: {},
+    entries,
+    playMode: size === 1 && phase.playMode === "copy" ? "normal" : phase.playMode,
+    copyTargetIndex: phase.copyTargetIndex < size ? phase.copyTargetIndex : 0,
+    sendTargetIndex: phase.sendTargetIndex < size ? phase.sendTargetIndex : 0
+  };
+}
+
 function makeTrainingTemplate(phase: Pick<PhaseState, "students">) {
   const names = activeIndexes(phase).map((index) => phase.students[index].trim());
   const rows = names.map((name) => name + "\t 3x   5MMM   101010   ❤20").join("\n");
   return ["参考练度：", rows].filter(Boolean).join("\n");
 }
 
-function createPhase(title: string, students = emptyStudents): PhaseState {
-  const phaseBase = { students: [...students, ...emptyStudents].slice(0, 6) };
+function createPhase(title: string, students = singleStudent): PhaseState {
+  const supplied = [...students, ...emptyStudents].slice(0, 6).map((name) => String(name || ""));
+  const lastActiveIndex = supplied.reduce((last, name, index) => name.trim() ? index : last, -1);
+  const rosterSize = Math.max(1, lastActiveIndex + 1);
+  const phaseBase = { students: supplied.map((name, index) => index < rosterSize ? name.trim() || `角色${index + 1}` : "") };
   return {
     id: uid("phase"),
     title,
     students: phaseBase.students,
+    rosterSize,
     training: makeTrainingTemplate(phaseBase),
     refs: "视频参考：",
     selectedCards: [],
@@ -110,11 +152,15 @@ function createPhase(title: string, students = emptyStudents): PhaseState {
 }
 
 function normalizePhase(raw: Partial<PhaseState>, index: number): PhaseState {
-  const students = Array.isArray(raw.students) ? [...raw.students, ...emptyStudents].slice(0, 6).map((name) => String(name || "")) : [...emptyStudents];
+  const supplied = Array.isArray(raw.students) ? [...raw.students, ...emptyStudents].slice(0, 6).map((name) => String(name || "")) : [...singleStudent];
+  const inferredSize = Math.max(1, supplied.reduce((last, name, studentIndex) => name.trim() ? studentIndex : last, -1) + 1);
+  const rosterSize = Math.max(1, Math.min(6, Math.round(Number(raw.rosterSize) || inferredSize)));
+  const students = supplied.map((name, studentIndex) => studentIndex < rosterSize ? name.trim() || `角色${studentIndex + 1}` : "");
   const phase = createPhase(String(raw.title || "P" + (index + 1)), students);
   return {
     ...phase,
     id: String(raw.id || phase.id),
+    rosterSize,
     training: typeof raw.training === "string" ? raw.training : makeTrainingTemplate({ students }),
     refs: typeof raw.refs === "string" ? raw.refs : "视频参考：",
     selectedCards: Array.isArray(raw.selectedCards) ? raw.selectedCards.filter((item) => Number.isInteger(item)) : [],
@@ -355,6 +401,29 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
   const selectedOrderLine = activePhase.selectedCards.map((index) => cardFromIndex(activePhase, index)).join(" ");
 
   const timelineText = useMemo(() => formatTimelineText(title, phases), [phases, title]);
+  const clipTimelineText = useMemo(() => formatTimelineText(title, clipPhases.map((phase) => {
+    const duration = normalizeCostTrackSettings(phase.costTrackSettings).durationSeconds;
+    const entries = [...phase.entries]
+      .sort((left, right) => {
+        const leftSecond = resolveEntrySecond(left, duration) ?? Number.POSITIVE_INFINITY;
+        const rightSecond = resolveEntrySecond(right, duration) ?? Number.POSITIVE_INFINITY;
+        return leftSecond - rightSecond;
+      })
+      .map((entry) => {
+        const second = resolveEntrySecond(entry, duration);
+        const targetIndexes = entry.effectTargetIndexes?.length
+          ? entry.effectTargetIndexes
+          : Number.isInteger(entry.effectTargetIndex) ? [entry.effectTargetIndex!] : [];
+        return {
+          ...entry,
+          triggerType: second === null ? entry.triggerType : "time" as const,
+          triggerValue: second === null ? entry.triggerValue : formatCountdown(duration - second),
+          target: entry.target.trim() || targetIndexes.map((index) => cardFromIndex(phase, index)).join("、")
+        };
+      });
+    return { ...phase, entries };
+  })), [clipPhases, title]);
+  const activeTimelineText = timelineViewMode === "tracks" ? clipTimelineText : timelineText;
   const timelinePayload = useMemo(() => ({ schema: "bamt.timeline.v1", title, fileName: timelineFileName, phases, activePhaseIndex, updatedAt: new Date().toISOString() }), [activePhaseIndex, phases, timelineFileName, title]);
   const clipTimelinePayload = useMemo(() => ({ schema: "bamt.clip-timeline.v1", title, sourceFileName: timelineFileName, phases: clipPhases, activePhaseIndex: activeClipPhaseIndex, updatedAt: new Date().toISOString() }), [activeClipPhaseIndex, clipPhases, timelineFileName, title]);
 
@@ -511,7 +580,9 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
       return;
     }
     if (activePhase.selectedCards.length !== requiredSelectionCount) {
-      pushLog("请按顺序点选 " + requiredSelectionCount + " 张牌；前三张为初始牌，后两张为固定顺序牌");
+      const initialCount = Math.min(3, requiredSelectionCount);
+      const fixedCount = Math.max(0, requiredSelectionCount - initialCount);
+      pushLog(`请按顺序点选 ${requiredSelectionCount} 张牌；前 ${initialCount} 张为初始牌${fixedCount > 0 ? `，后 ${fixedCount} 张为固定顺序牌` : ""}`);
       return;
     }
     updateActivePhase((phase) => ({ ...phase, deckOrder: baseDeckOrder(phase), copiedCards: {} }));
@@ -576,6 +647,16 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
       ...phase,
       entries: phase.entries.map((entry) => entry.id === id ? { ...entry, ...patch } : entry)
     }));
+  }
+
+  function changeTraditionalRosterSize(size: number) {
+    updateActivePhase((phase) => resizePhaseRoster(phase, size));
+    pushLog(`已将 ${activePhase.title} 编成人数调整为 ${size} 人，请重新锁定牌序`);
+  }
+
+  function changeClipRosterSize(size: number) {
+    updateActiveClipPhase((phase) => resizePhaseRoster(phase, size));
+    pushLog(`已将剪辑轴 ${activeClipPhase.title} 编成人数调整为 ${size} 人，请重新锁定牌序`);
   }
 
   function patchClipPhase(index: number, patch: Partial<PhaseState>) {
@@ -645,7 +726,7 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
     }));
   }
 
-  function createTrackEntry(cardIndex: number, timelineSecond: number, costSpent: number, effectDurationSeconds: number, playMode: CostTrackEntry["playMode"] = "normal", copyTargetIndex?: number, cardLabel?: string, effectTargetIndex?: number, exActionKey?: string) {
+  function createTrackEntry(cardIndex: number, timelineSecond: number, costSpent: number, effectDurationSeconds: number, playMode: CostTrackEntry["playMode"] = "normal", copyTargetIndex?: number, cardLabel?: string, effectTargetIndex?: number, effectTargetIndexes?: number[], exActionKey?: string, skillSourceIndex?: number) {
     updateActiveClipPhase((phase) => ({
       ...phase,
       entries: [...phase.entries, {
@@ -657,9 +738,11 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
         note: "",
         kind: "play",
         cardIndex,
+        skillSourceIndex,
         playMode,
         copyTargetIndex,
         effectTargetIndex,
+        effectTargetIndexes,
         exActionKey,
         timelineSecond,
         costSpent,
@@ -721,7 +804,7 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
 
   async function openPreviewWindow() {
     if (typeof api.openTimelinePreview === "function") {
-      const result = await api.openTimelinePreview(timelineText);
+      const result = await api.openTimelinePreview(activeTimelineText);
       pushLog(result.message);
       return;
     }
@@ -732,7 +815,7 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
     }
     preview.document.title = "排轴文本预览";
     preview.document.body.innerHTML = "<pre style=\"white-space:pre-wrap;font:16px/1.7 Consolas, Microsoft YaHei, monospace;padding:28px;background:#f5f9fc;color:#18324a;\"></pre>";
-    preview.document.querySelector("pre")!.textContent = timelineText;
+    preview.document.querySelector("pre")!.textContent = activeTimelineText;
     pushLog("已打开预览窗口");
   }
 
@@ -749,13 +832,13 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
 
   function exportTxt() {
     if (!canExportFinishedTrack()) return;
-    download(filenameBase + ".txt", timelineText, "text/plain");
+    download(filenameBase + ".txt", activeTimelineText, "text/plain");
     pushLog("已导出排轴 TXT");
   }
 
   function exportMd() {
     if (!canExportFinishedTrack()) return;
-    download(filenameBase + ".md", "\\x60\\x60\\x60text\n" + timelineText + "\\x60\\x60\\x60\n", "text/markdown");
+    download(filenameBase + ".md", "\\x60\\x60\\x60text\n" + activeTimelineText + "\\x60\\x60\\x60\n", "text/markdown");
     pushLog("已导出排轴 MD");
   }
 
@@ -851,11 +934,13 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
           </div>
           <TimelineCostTracks
           phase={activeClipPhase}
+          textPreview={clipTimelineText}
           onSettingsChange={(costTrackSettings) => patchClipPhase(activeClipPhaseIndex, { costTrackSettings })}
           onEntryChange={patchTrackEntry}
           onEntryCreate={createTrackEntry}
           onSortEntries={sortTrackEntries}
           onStudentBuildsChange={(studentBuilds) => patchClipPhase(activeClipPhaseIndex, { studentBuilds, students: studentBuilds.map((build) => build.name) })}
+          onRosterSizeChange={changeClipRosterSize}
           onDeckOrderChange={changeClipDeckOrder}
           onMarkerCreate={createTrackMarker}
           onEntryDelete={deleteTrackEntry}
@@ -866,10 +951,14 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
           <section className="timeline-block phase-roster-block">
             <div className="section-title">
               <h3>{activePhase.title} 队伍配置</h3>
-              <span>只影响当前 P</span>
+              <label className="formation-size-control">编成人数
+                <select value={activePhase.rosterSize} onChange={(event) => changeTraditionalRosterSize(Number(event.target.value))}>
+                  {[1, 2, 3, 4, 5, 6].map((size) => <option key={size} value={size}>{size} 人</option>)}
+                </select>
+              </label>
             </div>
             <div className="student-grid timeline-student-grid">
-              {activePhase.students.map((name, index) => (
+              {activePhase.students.slice(0, activePhase.rosterSize).map((name, index) => (
                 <label key={index}>角色 {index + 1}<input value={name} placeholder={"角色" + (index + 1)} onChange={(event) => patchStudent(index, event.target.value)} /></label>
               ))}
             </div>

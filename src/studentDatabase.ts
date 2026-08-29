@@ -110,6 +110,19 @@ export type StudentDatabaseEntry = {
 };
 
 export const studentDatabase = database.students as StudentDatabaseEntry[];
+export const studentDatabaseTimingCoverage = studentDatabase.reduce((coverage, student) => {
+  coverage.exAction += student.ex.actionFrames !== null ? 1 : 0;
+  coverage.exFirstApplication += student.ex.firstApplicationFrame !== null ? 1 : 0;
+  coverage.nsAction += student.ns.actionFrames !== null ? 1 : 0;
+  coverage.nsFirstApplication += student.ns.firstApplicationFrame !== null ? 1 : 0;
+  return coverage;
+}, {
+  total: studentDatabase.length,
+  exAction: 0,
+  exFirstApplication: 0,
+  nsAction: 0,
+  nsFirstApplication: 0
+});
 export const studentDatabaseMeta = {
   source: database.source,
   generatedAt: database.generatedAt,

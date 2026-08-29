@@ -1,6 +1,6 @@
 import { AlertTriangle, Calculator, CheckCircle2, Clock3, Coins, Copy, GripVertical, LockKeyhole, Magnet, Maximize2, Minus, MousePointer2, Plus, RotateCcw, Search, Settings2, Skull, Sparkles, Trash2, Users } from "lucide-react";
-import { useDeferredValue, useMemo, useRef, useState, type CSSProperties } from "react";
-import { studentDatabase, studentDatabaseMeta, type SkillCostEffect, type SkillTargeting, type StudentDatabaseEntry } from "./studentDatabase";
+import { useDeferredValue, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { studentDatabase, studentDatabaseMeta, studentDatabaseTimingCoverage, type SkillCostEffect, type SkillTargeting, type StudentDatabaseEntry } from "./studentDatabase";
 
 export type CostTrackSettings = {
   durationSeconds: number;
@@ -80,6 +80,15 @@ export type SkillTrackKind = "ns" | "ps" | "ss";
 export type SkillTimingMode = "always" | "interval" | "manual" | "event";
 export type RecoveryEffectType = "none" | "flatSelf" | "percentTeam";
 
+export type NsDelayPoint = {
+  id: string;
+  atSecond: number;
+  delaySeconds: number;
+  reason: string;
+  /** The periodic NS activation where this cumulative schedule shift starts. */
+  targetSequence?: number;
+};
+
 export type StudentSkillTrack = {
   level: number;
   timingMode: SkillTimingMode;
@@ -95,6 +104,7 @@ export type StudentSkillTrack = {
   triggerLabel?: string;
   actionSeconds?: number | null;
   firstApplicationSeconds?: number | null;
+  nsDelayPoints?: NsDelayPoint[];
   costEffects?: SkillCostEffect[];
   targeting?: SkillTargeting;
 };
@@ -132,6 +142,8 @@ export type CostTrackEntry = {
   note: string;
   kind?: "play" | "transition" | "retreat" | "death";
   cardIndex?: number;
+  /** Student whose EX definition and timeline lane are shown. The physical card remains cardIndex. */
+  skillSourceIndex?: number;
   timelineSecond?: number;
   costSpent?: number;
   effectDurationSeconds?: number;
@@ -148,6 +160,7 @@ export type CostTrackEntry = {
 export type CostTrackPhase = {
   title: string;
   students: string[];
+  rosterSize?: number;
   entries: CostTrackEntry[];
   costTrackSettings?: CostTrackSettings;
   studentBuilds?: TimelineStudentBuild[];
@@ -210,6 +223,20 @@ function normalizeSkillTrack(raw: Partial<StudentSkillTrack> | undefined, kind: 
     triggerLabel: raw?.triggerLabel ? String(raw.triggerLabel) : undefined,
     actionSeconds: Number.isFinite(raw?.actionSeconds) ? Number(raw?.actionSeconds) : null,
     firstApplicationSeconds: Number.isFinite(raw?.firstApplicationSeconds) ? Number(raw?.firstApplicationSeconds) : null,
+    nsDelayPoints: kind === "ns" && Array.isArray(raw?.nsDelayPoints)
+      ? raw.nsDelayPoints
+        .filter((point): point is NsDelayPoint => Boolean(point && typeof point === "object"))
+        .map((point, index) => ({
+          id: String(point.id || `ns-delay-${index}`),
+          atSecond: clampNumber(point.atSecond, 0, 900, 0),
+          delaySeconds: clampNumber(point.delaySeconds, 0, 900, 0),
+          reason: String(point.reason || "跑动 / 手动延后"),
+          targetSequence: Number.isInteger(point.targetSequence) && Number(point.targetSequence) > 0
+            ? Number(point.targetSequence)
+            : undefined
+        }))
+        .sort((left, right) => left.atSecond - right.atSecond)
+      : undefined,
     costEffects: Array.isArray(raw?.costEffects) ? raw.costEffects : undefined,
     targeting: raw?.targeting
   };
@@ -430,6 +457,11 @@ type SpecialCardState = {
   recoveryBuffStart: number;
   recoveryBuffUntil: number;
   recoveryBuffValue: number;
+  ibukiInitialized: boolean;
+  ibukiFriendIndexes: number[];
+  ibukiShells: number;
+  ibukiShellFlower: boolean;
+  ibukiInitialSecond: number;
 };
 
 type ResolvedExAction = {
@@ -439,6 +471,9 @@ type ResolvedExAction = {
   targeting?: SkillTargeting;
   forcedPlayMode?: "normal" | "lock";
   source?: string;
+  exactTargetCount?: number;
+  fixedTargetIndexes?: number[];
+  effectDurationSeconds?: number;
 };
 
 const SPECIAL_STUDENT_IDS = {
@@ -447,7 +482,8 @@ const SPECIAL_STUDENT_IDS = {
   neruUniform: 10111,
   mikaSwimsuit: 10122,
   kisakiSwimsuit: 10145,
-  nagisaSwimsuit: 20048
+  nagisaSwimsuit: 20048,
+  ibukiSwimsuit: 20060
 } as const;
 
 function createSpecialCardStates(builds: TimelineStudentBuild[]) {
@@ -460,7 +496,12 @@ function createSpecialCardStates(builds: TimelineStudentBuild[]) {
     regularExUses: 0,
     recoveryBuffStart: -1,
     recoveryBuffUntil: -1,
-    recoveryBuffValue: 0
+    recoveryBuffValue: 0,
+    ibukiInitialized: false,
+    ibukiFriendIndexes: [],
+    ibukiShells: 0,
+    ibukiShellFlower: false,
+    ibukiInitialSecond: -1
   }));
 }
 
@@ -495,6 +536,31 @@ function specialExActions(build: TimelineStudentBuild | undefined, state: Specia
       return second < state.formUntil
         ? [{ key: "attack", label: "这招可要疼了哦？", baseCost: 4, targeting: { side: "enemy", scope: "selectedEnemy", count: 1, excludesSelf: false, selectable: true, rawTargets: ["Enemy"] }, forcedPlayMode: "normal", source: "制服状态中的攻击牌" }]
         : [{ ...fallback, baseCost: 1, forcedPlayMode: "lock", source: "使用后 70 秒内替换为 4C 攻击牌" }];
+    case SPECIAL_STUDENT_IDS.ibukiSwimsuit:
+      return state.ibukiInitialized
+        ? [{
+            key: "friendBuff",
+            label: "选哪个好呢？",
+            baseCost: 3,
+            targeting: { side: "ally", scope: "selectedStrikers", count: 2, excludesSelf: true, selectable: true, rawTargets: ["Striker"] },
+            forcedPlayMode: "normal",
+            exactTargetCount: 2,
+            fixedTargetIndexes: [...state.ibukiFriendIndexes],
+            effectDurationSeconds: 28,
+            source: state.ibukiShellFlower
+              ? "对两名已指定好友生效 28 秒；贝壳花强化效果"
+              : `对两名已指定好友生效 28 秒；贝壳 ${state.ibukiShells}/12`
+          }]
+        : [{
+            key: "chooseFriends",
+            label: "伊吹的好朋友！",
+            baseCost: 0,
+            targeting: { side: "ally", scope: "selectedStrikers", count: 2, excludesSelf: true, selectable: true, rawTargets: ["Striker"] },
+            forcedPlayMode: "lock",
+            exactTargetCount: 2,
+            effectDurationSeconds: 0,
+            source: "选择恰好两名前锋好友；立即回牌并永久切换 EX"
+          }];
     default:
       return [fallback];
   }
@@ -505,7 +571,7 @@ function resolveSpecialExAction(build: TimelineStudentBuild | undefined, state: 
   return actions.find((action) => action.key === requestedKey) || actions[0];
 }
 
-function applySpecialCardOutcome(build: TimelineStudentBuild | undefined, state: SpecialCardState | undefined, action: ResolvedExAction, second: number) {
+function applySpecialCardOutcome(build: TimelineStudentBuild | undefined, state: SpecialCardState | undefined, action: ResolvedExAction, second: number, entry?: CostTrackEntry) {
   if (!build || !state) return action.forcedPlayMode;
   switch (build.studentId) {
     case SPECIAL_STUDENT_IDS.mikaSwimsuit:
@@ -538,11 +604,20 @@ function applySpecialCardOutcome(build: TimelineStudentBuild | undefined, state:
     case SPECIAL_STUDENT_IDS.neruUniform:
       if (action.key === "base") state.formUntil = second + 70;
       break;
+    case SPECIAL_STUDENT_IDS.ibukiSwimsuit:
+      if (action.key === "chooseFriends") {
+        state.ibukiInitialized = true;
+        state.ibukiFriendIndexes = [...new Set(entry?.effectTargetIndexes || [])].slice(0, 2);
+        state.ibukiShells = 0;
+        state.ibukiShellFlower = false;
+        state.ibukiInitialSecond = second;
+      }
+      break;
   }
   return action.forcedPlayMode;
 }
 
-function specialCardStatus(build: TimelineStudentBuild | undefined, state: SpecialCardState | undefined, second: number) {
+function specialCardStatus(build: TimelineStudentBuild | undefined, state: SpecialCardState | undefined, second: number, builds?: TimelineStudentBuild[]) {
   if (!build || !state) return "";
   switch (build.studentId) {
     case SPECIAL_STUDENT_IDS.mikaSwimsuit:
@@ -563,6 +638,15 @@ function specialCardStatus(build: TimelineStudentBuild | undefined, state: Speci
       return second < state.formUntil ? `制服形态剩余 ${(state.formUntil - second).toFixed(1)} 秒；4C 攻击后普通沉底` : "1C 进入制服形态并锁牌留位";
     case SPECIAL_STUDENT_IDS.nagisaSwimsuit:
       return "对选中友方赋予 COST 超载：额度内费用不足也可出牌";
+    case SPECIAL_STUDENT_IDS.ibukiSwimsuit: {
+      if (!state.ibukiInitialized) return "0C 选择两名前锋好友；立即回牌并切换为 3C EX";
+      const friends = state.ibukiFriendIndexes
+        .map((index) => builds?.[index]?.name || `角色${index + 1}`)
+        .join(" / ");
+      return state.ibukiShellFlower
+        ? `好友 ${friends}；贝壳花已就绪，3C EX 与后续 NS 获得强化`
+        : `好友 ${friends}；贝壳 ${state.ibukiShells}/12（好友每次消耗 COST +3）`;
+    }
     default:
       return "";
   }
@@ -582,13 +666,24 @@ function resolveCostPayment(cost: number, requiredCost: number, debtAllowance = 
 
 function notifySpecialStatesOfExPlay(builds: TimelineStudentBuild[], states: SpecialCardState[], sourceIndex: number) {
   builds.forEach((build, index) => {
-    if (build.studentId !== SPECIAL_STUDENT_IDS.hanakoSwimsuit || index === sourceIndex) return;
     const state = states[index];
-    if (state.waterTokens >= 2) return;
-    state.waterProgress += 40;
-    while (state.waterProgress >= 100 && state.waterTokens < 2) {
-      state.waterProgress -= 100;
-      state.waterTokens += 1;
+    if (build.studentId === SPECIAL_STUDENT_IDS.hanakoSwimsuit && index !== sourceIndex) {
+      if (state.waterTokens >= 2) return;
+      state.waterProgress += 40;
+      while (state.waterProgress >= 100 && state.waterTokens < 2) {
+        state.waterProgress -= 100;
+        state.waterTokens += 1;
+      }
+    }
+    if (build.studentId === SPECIAL_STUDENT_IDS.ibukiSwimsuit
+      && state.ibukiInitialized
+      && !state.ibukiShellFlower
+      && state.ibukiFriendIndexes.includes(sourceIndex)) {
+      state.ibukiShells += 3;
+      if (state.ibukiShells >= 12) {
+        state.ibukiShells = 12;
+        state.ibukiShellFlower = true;
+      }
     }
   });
 }
@@ -662,7 +757,9 @@ function hasValidSelectableTarget(
   studentIndex: number,
   active: Set<number>,
   builds: TimelineStudentBuild[],
-  actionTargeting?: SkillTargeting
+  actionTargeting?: SkillTargeting,
+  exactTargetCount?: number,
+  fixedTargetIndexes?: number[]
 ) {
   const target = selectableSkillTarget(builds[studentIndex], actionTargeting);
   if (!target || target.side !== "ally" || !target.selectable) return true;
@@ -673,7 +770,14 @@ function hasValidSelectableTarget(
   if (target.scope === "selectedStrikers") {
     const indexes = [...new Set(entry.effectTargetIndexes || [])]
       .filter((index) => active.has(index) && builds[index]?.position === "striker" && (!target.excludesSelf || index !== studentIndex));
-    return indexes.length > 0 && indexes.length <= (target.count ?? 3);
+    if (fixedTargetIndexes?.length) {
+      const fixed = [...new Set(fixedTargetIndexes)]
+        .filter((index) => active.has(index) && builds[index]?.position === "striker" && (!target.excludesSelf || index !== studentIndex));
+      return indexes.length === fixed.length && indexes.every((index) => fixed.includes(index));
+    }
+    return exactTargetCount !== undefined
+      ? indexes.length === exactTargetCount
+      : indexes.length > 0 && indexes.length <= (target.count ?? 3);
   }
   return true;
 }
@@ -722,6 +826,21 @@ function runtimeBaseExCost(studentIndex: number, builds: TimelineStudentBuild[],
   return builds[studentIndex]?.exCost ?? 0;
 }
 
+function resolveRuntimeExAction(studentIndex: number, builds: TimelineStudentBuild[], copiedCards: Map<number, number>, specialStates: SpecialCardState[], second: number, requestedKey?: string): ResolvedExAction {
+  const copiedTarget = copiedCards.get(studentIndex);
+  if (copiedTarget !== undefined) {
+    const copiedBuild = builds[copiedTarget];
+    return {
+      key: "copied",
+      label: `${copiedBuild?.name || "复制技能"}（复制）`,
+      baseCost: Math.max(0, (copiedBuild?.exCost ?? 0) - 1),
+      targeting: copiedBuild?.exTargeting,
+      source: `复制 ${copiedBuild?.name || "目标学生"} 的 EX`
+    };
+  }
+  return resolveSpecialExAction(builds[studentIndex], specialStates[studentIndex], second, requestedKey);
+}
+
 function optionalExtraCost(entry: CostTrackEntry, build: TimelineStudentBuild | undefined, studentIndex: number, discounts: Map<number, ActiveExtraCostDiscount[]>) {
   const effect = build?.exCostEffects?.find((candidate) => candidate.type === "extraCostLimit");
   if (!effect) return 0;
@@ -759,13 +878,202 @@ function overloadAllowance(studentIndex: number, second: number, overloads: Map<
     .reduce((maximum, effect) => Math.max(maximum, effect.debtLimit), 0);
 }
 
+type ExAnimationWindow = {
+  studentIndex: number;
+  start: number;
+  end: number;
+  entryId: string;
+  label: string;
+};
+
+type NsScheduleWindow = {
+  studentIndex: number;
+  sequence: number;
+  plannedTrigger: number;
+  actionStart: number;
+  actionEnd: number;
+  applicationStart: number;
+  effectEnd: number;
+  cancelled: boolean;
+  interruptSecond?: number;
+  cancelReason?: string;
+  deferredBy: number;
+  delayReasons: string[];
+  actionTimingKnown: boolean;
+  applicationTimingKnown: boolean;
+};
+
+type NsTimelineDrag = {
+  studentIndex: number;
+  sequence: number;
+  pointerId: number;
+  startClientX: number;
+  startActionSecond: number;
+  baseOwnDelay: number;
+  previewOwnDelay: number;
+  previewActionSecond: number;
+  moved: boolean;
+};
+
+function buildExAnimationWindows(phase: CostTrackPhase, builds: TimelineStudentBuild[], duration: number): ExAnimationWindow[] {
+  return phase.entries.flatMap((entry) => {
+    if (entry.kind && entry.kind !== "play") return [];
+    const studentIndex = findEntryStudentIndex(phase, entry);
+    const skillSourceIndex = findEntrySkillSourceIndex(phase, entry);
+    const start = resolveEntrySecond(entry, duration);
+    if (studentIndex < 0 || skillSourceIndex < 0 || start === null) return [];
+    const source = builds[skillSourceIndex];
+    const actor = builds[studentIndex];
+    const actionSeconds = source?.exActionSeconds ?? actor?.exActionSeconds;
+    if (actionSeconds == null || actionSeconds <= 0) return [];
+    return [{
+      studentIndex,
+      start: snapTimelineSecond(start, duration),
+      end: snapTimelineSecond(Math.min(duration, start + actionSeconds), duration),
+      entryId: entry.id,
+      label: source?.name || actor?.name || `角色${studentIndex + 1}`
+    }];
+  }).filter((window) => window.end > window.start).sort((left, right) => left.start - right.start);
+}
+
+function isPlaceholderStudentBuild(build: TimelineStudentBuild) {
+  return !build.studentId && /^角色[1-6]$/.test(build.name.trim());
+}
+
+function buildNsSchedule(phase: CostTrackPhase, builds: TimelineStudentBuild[], duration: number, exWindows = buildExAnimationWindows(phase, builds, duration)): NsScheduleWindow[] {
+  const result: NsScheduleWindow[] = [];
+  builds.forEach((build, studentIndex) => {
+    const skill = build.skills.ns;
+    if (!build.name.trim() || isPlaceholderStudentBuild(build) || skill.timingMode === "always" || build.studentId === SPECIAL_STUDENT_IDS.ibukiSwimsuit) return;
+    const planned: number[] = [];
+    if (skill.timingMode === "manual") planned.push(skill.firstTriggerSeconds);
+    else if (skill.timingMode === "event") {
+      // Battle-start events are deterministic. Attack-count and other event
+      // triggers must be placed by the user instead of being fabricated.
+      if (skill.triggerType === "battleStart") planned.push(0);
+      else if (skill.firstTriggerSeconds > 0) planned.push(skill.firstTriggerSeconds);
+    }
+    else if (skill.intervalSeconds > 0) {
+      for (let second = skill.firstTriggerSeconds; second < duration && planned.length < 200; second += skill.intervalSeconds) planned.push(second);
+    }
+    const ownExWindows = exWindows.filter((window) => window.studentIndex === studentIndex);
+    const delayPoints = [...(skill.nsDelayPoints || [])].sort((left, right) => left.atSecond - right.atSecond);
+    const legacyDelayTargets = new Map<string, number>();
+    delayPoints.filter((point) => !point.targetSequence).forEach((point) => {
+      if (!planned.length) return;
+      const closestIndex = planned.reduce((bestIndex, trigger, index) => (
+        Math.abs(trigger - point.atSecond) < Math.abs(planned[bestIndex] - point.atSecond) ? index : bestIndex
+      ), 0);
+      legacyDelayTargets.set(point.id, closestIndex + 1);
+    });
+    let cumulativeScheduleDelay = 0;
+    planned.forEach((rawTrigger, activationIndex) => {
+      const sequence = activationIndex + 1;
+      const plannedTrigger = snapTimelineSecond(rawTrigger, duration);
+      const actionTimingKnown = skill.actionSeconds != null;
+      const applicationTimingKnown = skill.firstApplicationSeconds != null;
+      const actionDuration = Math.max(0, skill.actionSeconds ?? 0);
+      const applicationDelay = Math.max(0, skill.firstApplicationSeconds ?? skill.actionSeconds ?? 0);
+      const delayReasons: string[] = [];
+      let actionStart = plannedTrigger + cumulativeScheduleDelay;
+      if (cumulativeScheduleDelay > 0.0005) {
+        delayReasons.push(`继承前序 NS 延后 +${formatFrameSecond(cumulativeScheduleDelay)}s`);
+      }
+
+      const updateCumulativeScheduleDelay = () => {
+        cumulativeScheduleDelay = Math.max(
+          cumulativeScheduleDelay,
+          Math.max(0, actionStart - plannedTrigger),
+        );
+      };
+
+      // An NS whose trigger falls inside this student's EX action animation waits
+      // for that animation. EX effect coverage is deliberately not used here.
+      const queueAfterEx = () => {
+        let moved = true;
+        while (moved) {
+          moved = false;
+          const occupying = ownExWindows.find((window) => actionStart >= window.start - 0.0005 && actionStart < window.end - 0.0005);
+          if (occupying) {
+            delayReasons.push(`等待 ${occupying.label} EX 动画结束`);
+            actionStart = occupying.end;
+            moved = true;
+          }
+        }
+      };
+      queueAfterEx();
+      updateCumulativeScheduleDelay();
+
+      let applicationStart = actionStart + applicationDelay;
+      // Apply each adjustment once at its target activation. Its resulting
+      // offset is inherited by every later NS instead of being reapplied.
+      const activationDelayPoints = delayPoints.filter((point) => (
+        point.targetSequence === sequence || (!point.targetSequence && legacyDelayTargets.get(point.id) === sequence)
+      ));
+      for (const point of activationDelayPoints) {
+        const delay = Math.max(0, point.delaySeconds);
+        if (delay <= 0) continue;
+        actionStart += delay;
+        applicationStart += delay;
+        delayReasons.push(`第 ${sequence} 次起：${point.reason || "手动延后"} +${formatFrameSecond(delay)}s`);
+      }
+      queueAfterEx();
+      updateCumulativeScheduleDelay();
+      applicationStart = actionStart + applicationDelay;
+
+      // Once the NS action has started, an EX beginning before the first NS
+      // application cancels this activation. Later cycles retain any accumulated delay.
+      const interrupting = ownExWindows.find((window) => window.start > actionStart + 0.0005 && window.start < applicationStart - 0.0005);
+      const cancelled = Boolean(interrupting);
+      const effectEnd = snapTimelineSecond(Math.min(duration, applicationStart + Math.max(0, skill.durationSeconds)), duration);
+      result.push({
+        studentIndex,
+        sequence,
+        plannedTrigger,
+        actionStart: snapTimelineSecond(actionStart, duration),
+        actionEnd: snapTimelineSecond(Math.min(duration, actionStart + actionDuration), duration),
+        applicationStart: snapTimelineSecond(applicationStart, duration),
+        effectEnd,
+        cancelled,
+        interruptSecond: interrupting?.start,
+        cancelReason: interrupting ? `${interrupting.label} EX 在 NS 首次生效前开始，本轮 NS 被打断` : undefined,
+        deferredBy: Math.max(0, actionStart - plannedTrigger),
+        delayReasons,
+        actionTimingKnown,
+        applicationTimingKnown
+      });
+    });
+  });
+  return result.sort((left, right) => left.plannedTrigger - right.plannedTrigger || left.studentIndex - right.studentIndex);
+}
+
 function buildRuntimeCostEffects(phase: CostTrackPhase, builds: TimelineStudentBuild[], duration: number) {
   const events: RuntimeCostEffectEvent[] = [];
   const recoveryBuffs: TimedRecoveryBuff[] = [];
+  const exAnimationWindows = buildExAnimationWindows(phase, builds, duration);
+  const nsSchedule = buildNsSchedule(phase, builds, duration, exAnimationWindows);
   builds.forEach((build, sourceIndex) => {
     (["ns", "ps", "ss"] as SkillTrackKind[]).forEach((kind) => {
       const skill = build.skills[kind];
       const effects = skillCostEffects(build, kind);
+      if (kind === "ns") {
+        for (const window of nsSchedule.filter((item) => item.studentIndex === sourceIndex && !item.cancelled)) {
+          for (const effect of effects) {
+            if (effect.type === "recoveryBase" || effect.type === "recoveryPercent") continue;
+            const effectSecond = effect.applySeconds == null
+              ? window.applicationStart
+              : window.actionStart + effect.applySeconds;
+            events.push({
+              second: snapTimelineSecond(Math.min(duration, effectSecond), duration),
+              sourceIndex,
+              effect,
+              level: skill.level,
+              conditionCount: window.sequence
+            });
+          }
+        }
+        return;
+      }
       const starts: number[] = [];
       // Battle-start effects are automatic game events. Keep them active even
       // if an older saved phase stored a manual/event editor mode.
@@ -788,21 +1096,25 @@ function buildRuntimeCostEffects(phase: CostTrackPhase, builds: TimelineStudentB
   phase.entries.forEach((entry) => {
     if (entry.kind && entry.kind !== "play") return;
     const sourceIndex = findEntryStudentIndex(phase, entry);
+    const skillSourceIndex = findEntrySkillSourceIndex(phase, entry);
     const start = resolveEntrySecond(entry, duration);
-    if (sourceIndex < 0 || start === null) return;
-    for (const effect of builds[sourceIndex]?.exCostEffects || []) {
+    if (sourceIndex < 0 || skillSourceIndex < 0 || start === null) return;
+    for (const effect of builds[skillSourceIndex]?.exCostEffects || []) {
       const second = start + (effect.applySeconds ?? 0);
       if (effect.type === "recoveryBase" || effect.type === "recoveryPercent") {
-        recoveryBuffs.push({ start: second, end: second + (effect.durationSeconds ?? 0), sourceIndex, sourceEntryId: entry.id, type: effect.type, value: costEffectValue(effect, builds[sourceIndex].exLevel), target: effect.target, effectTargetIndex: entry.effectTargetIndex, effectTargetIndexes: entry.effectTargetIndexes });
+        recoveryBuffs.push({ start: second, end: second + (effect.durationSeconds ?? 0), sourceIndex, sourceEntryId: entry.id, type: effect.type, value: costEffectValue(effect, builds[skillSourceIndex].exLevel), target: effect.target, effectTargetIndex: entry.effectTargetIndex, effectTargetIndexes: entry.effectTargetIndexes });
       } else {
-        events.push({ second, sourceIndex, sourceEntryId: entry.id, effect, level: builds[sourceIndex].exLevel, effectTargetIndex: entry.effectTargetIndex, effectTargetIndexes: entry.effectTargetIndexes, conditionCount: entry.costConditionCount });
+        events.push({ second, sourceIndex, sourceEntryId: entry.id, effect, level: builds[skillSourceIndex].exLevel, effectTargetIndex: entry.effectTargetIndex, effectTargetIndexes: entry.effectTargetIndexes, conditionCount: entry.costConditionCount });
       }
     }
   });
-  return { events, recoveryBuffs };
+  return { events, recoveryBuffs, nsSchedule, exAnimationWindows };
 }
 
-function skillIsActive(skill: StudentSkillTrack, elapsed: number) {
+function skillIsActive(skill: StudentSkillTrack, elapsed: number, kind?: SkillTrackKind, studentIndex?: number, nsSchedule?: NsScheduleWindow[]) {
+  if (kind === "ns" && studentIndex !== undefined && nsSchedule) {
+    return nsSchedule.some((window) => window.studentIndex === studentIndex && !window.cancelled && elapsed >= window.applicationStart && elapsed < window.effectEnd);
+  }
   if (skill.timingMode === "always") return true;
   if (skill.timingMode === "event") return false;
   if (skill.timingMode === "manual") return elapsed >= skill.firstTriggerSeconds && elapsed < skill.firstTriggerSeconds + skill.durationSeconds;
@@ -815,7 +1127,7 @@ function skillCostEffects(build: TimelineStudentBuild, kind: SkillTrackKind) {
   return kind === "ns" && build.gearNsEnabled ? [...base, ...(build.gearNsCostEffects || [])] : base;
 }
 
-function recoveryPerSecond(active: Set<number>, builds: TimelineStudentBuild[], settings: CostTrackSettings, elapsed: number, recoveryBuffs: TimedRecoveryBuff[] = [], legalPlayIds: Set<string> = new Set(), specialStates?: SpecialCardState[]) {
+function recoveryPerSecond(active: Set<number>, builds: TimelineStudentBuild[], settings: CostTrackSettings, elapsed: number, recoveryBuffs: TimedRecoveryBuff[] = [], legalPlayIds: Set<string> = new Set(), specialStates?: SpecialCardState[], nsSchedule?: NsScheduleWindow[]) {
   const flatByTarget = new Map<number, number>();
   const percentByTarget = new Map<number, number>();
   for (const index of active) {
@@ -823,7 +1135,7 @@ function recoveryPerSecond(active: Set<number>, builds: TimelineStudentBuild[], 
     if (!build) continue;
     for (const kind of ["ns", "ps", "ss"] as SkillTrackKind[]) {
       const skill = build.skills[kind];
-      if (!skillIsActive(skill, elapsed)) continue;
+      if (!skillIsActive(skill, elapsed, kind, index, nsSchedule)) continue;
       const effects = skillCostEffects(build, kind).filter((effect) => effect.type === "recoveryBase" || effect.type === "recoveryPercent");
       if (effects.length) {
         for (const effect of effects) {
@@ -883,13 +1195,13 @@ type TrackRuntimeState = SimulatedState & {
   appliedCostEffects: Array<{ second: number; sourceIndex: number; type: SkillCostEffect["type"]; targets: number[] }>;
 };
 
-function advanceCost(cost: number, from: number, to: number, active: Set<number>, builds: TimelineStudentBuild[], settings: CostTrackSettings, maxCost: number, recoveryBuffs: TimedRecoveryBuff[] = [], legalPlayIds: Set<string> = new Set(), specialStates?: SpecialCardState[]) {
+function advanceCost(cost: number, from: number, to: number, active: Set<number>, builds: TimelineStudentBuild[], settings: CostTrackSettings, maxCost: number, recoveryBuffs: TimedRecoveryBuff[] = [], legalPlayIds: Set<string> = new Set(), specialStates?: SpecialCardState[], nsSchedule?: NsScheduleWindow[]) {
   if (to <= from) return cost;
   let next = cost;
   for (let frame = timelineFrame(from); frame < timelineFrame(to); frame += 1) {
     const start = Math.max(from, frameSecond(frame));
     const end = Math.min(to, frameSecond(frame + 1));
-    if (end > start) next = Math.min(maxCost, next + (end - start) * recoveryPerSecond(active, builds, settings, start, recoveryBuffs, legalPlayIds, specialStates));
+    if (end > start) next = Math.min(maxCost, next + (end - start) * recoveryPerSecond(active, builds, settings, start, recoveryBuffs, legalPlayIds, specialStates, nsSchedule));
   }
   return next;
 }
@@ -927,7 +1239,7 @@ function trackStateAt(phase: CostTrackPhase, settings: CostTrackSettings, target
   let cursor = 0;
   let cost = clamp(settings.startCost, 0, maxCost);
   for (const item of timed) {
-    cost = advanceCost(cost, cursor, item.second, active, builds, settings, maxCost, costRuntime.recoveryBuffs, legalPlayIds, specialStates);
+    cost = advanceCost(cost, cursor, item.second, active, builds, settings, maxCost, costRuntime.recoveryBuffs, legalPlayIds, specialStates, costRuntime.nsSchedule);
     cursor = item.second;
     if (item.kind === "effect") {
       const runtimeEffect = item.effect;
@@ -972,15 +1284,17 @@ function trackStateAt(phase: CostTrackPhase, settings: CostTrackSettings, target
     }
     if (entry.kind && entry.kind !== "play") continue;
     const cardIndex = findEntryStudentIndex(phase, entry);
-    const action = resolveSpecialExAction(builds[cardIndex], specialStates[cardIndex], item.second, entry.exActionKey);
+    const skillSourceIndex = findEntrySkillSourceIndex(phase, entry);
+    const action = resolveRuntimeExAction(cardIndex, builds, copiedCards, specialStates, item.second, entry.exActionKey);
     const spent = discountedExCost(runtimeBaseExCost(cardIndex, builds, copiedCards, specialStates, item.second, action.key), cardIndex, discounts)
-      + optionalExtraCost(entry, builds[cardIndex], cardIndex, extraCostDiscounts);
+      + optionalExtraCost(entry, builds[skillSourceIndex], cardIndex, extraCostDiscounts);
     const debtLimit = overloadAllowance(cardIndex, item.second, overloads);
     const payment = resolveCostPayment(cost, spent, debtLimit);
     const legal = cardIndex >= 0
       && active.has(cardIndex)
       && deck.slice(0, 3).includes(cardIndex)
-      && hasValidSelectableTarget(entry, cardIndex, active, builds, action.targeting)
+      && (skillSourceIndex === cardIndex || copiedCards.get(cardIndex) === skillSourceIndex)
+      && hasValidSelectableTarget(entry, cardIndex, active, builds, action.targeting, action.exactTargetCount, action.fixedTargetIndexes)
       && payment.enough;
     if (!legal) continue;
     cost -= spent;
@@ -988,8 +1302,8 @@ function trackStateAt(phase: CostTrackPhase, settings: CostTrackSettings, target
     consumeDiscounts(cardIndex, discounts);
     consumeExtraCostDiscounts(cardIndex, extraCostDiscounts);
     notifySpecialStatesOfExPlay(builds, specialStates, cardIndex);
-    const specialMode = applySpecialCardOutcome(builds[cardIndex], specialStates[cardIndex], action, item.second);
-    const effectiveMode = specialMode || entry.playMode || "normal";
+    const specialMode = applySpecialCardOutcome(builds[cardIndex], specialStates[cardIndex], action, item.second, entry);
+    const effectiveMode = copiedCards.has(cardIndex) ? "normal" : specialMode || entry.playMode || "normal";
     if (effectiveMode === "copy" && Number.isInteger(entry.copyTargetIndex)) {
       copiedCards.set(cardIndex, entry.copyTargetIndex!);
     } else if (effectiveMode !== "lock") {
@@ -997,9 +1311,9 @@ function trackStateAt(phase: CostTrackPhase, settings: CostTrackSettings, target
       copiedCards.delete(cardIndex);
     }
   }
-  cost = advanceCost(cost, cursor, targetFrameSecond, active, builds, settings, maxCost, costRuntime.recoveryBuffs, legalPlayIds, specialStates);
+  cost = advanceCost(cost, cursor, targetFrameSecond, active, builds, settings, maxCost, costRuntime.recoveryBuffs, legalPlayIds, specialStates, costRuntime.nsSchedule);
   const availableActions = builds.map((build, index) => copiedCards.has(index)
-    ? [{ key: "copied", label: `${builds[copiedCards.get(index)!]?.name || "复制"}（复制）`, baseCost: runtimeBaseExCost(index, builds, copiedCards), targeting: builds[copiedCards.get(index)!]?.exTargeting }]
+    ? [resolveRuntimeExAction(index, builds, copiedCards, specialStates, targetFrameSecond)]
     : specialExActions(build, specialStates[index], targetFrameSecond));
   const baseNextCosts = availableActions.map((actions) => actions[0]?.baseCost ?? 0);
   const actionCosts = availableActions.map((actions, index) => actions.map((action) => ({
@@ -1009,7 +1323,7 @@ function trackStateAt(phase: CostTrackPhase, settings: CostTrackSettings, target
   return {
     cost,
     activeCount: active.size,
-    recoveryPerSecond: recoveryPerSecond(active, builds, settings, targetFrameSecond, costRuntime.recoveryBuffs, legalPlayIds, specialStates),
+    recoveryPerSecond: recoveryPerSecond(active, builds, settings, targetFrameSecond, costRuntime.recoveryBuffs, legalPlayIds, specialStates, costRuntime.nsSchedule),
     active,
     deck,
     hand: deck.slice(0, 3),
@@ -1021,7 +1335,7 @@ function trackStateAt(phase: CostTrackPhase, settings: CostTrackSettings, target
     baseNextCosts,
     nextCostSources: builds.map((_, index) => [
       ...(availableActions[index]?.[0]?.source ? [availableActions[index][0].source!] : []),
-      ...(specialCardStatus(builds[index], specialStates[index], targetFrameSecond) ? [specialCardStatus(builds[index], specialStates[index], targetFrameSecond)] : []),
+      ...(specialCardStatus(builds[index], specialStates[index], targetFrameSecond, builds) ? [specialCardStatus(builds[index], specialStates[index], targetFrameSecond, builds)] : []),
       ...(discounts.get(index) || []).map((discount) => `${discount.source}：${discount.type === "costDiscountPercent" ? `${Math.abs(discount.value)}%` : `${Math.abs(discount.value)} COST`}（剩余 ${discount.remainingUses} 次）`)
     ]),
     extraCostReductions: builds.map((_, index) => (extraCostDiscounts.get(index) || []).reduce((total, discount) => total + discount.value, 0)),
@@ -1051,15 +1365,18 @@ function entryRuntimePresentation(phase: CostTrackPhase, settings: CostTrackSett
   if (second === null) return null;
   const builds = normalizeStudentBuilds(phase.studentBuilds, phase.students);
   const studentIndex = findEntryStudentIndex(phase, entry);
+  const skillSourceIndex = findEntrySkillSourceIndex(phase, entry);
   const state = trackStateAt(phase, settings, second, entry.id);
-  if (studentIndex < 0 || !builds[studentIndex]) return null;
-  const action = resolveSpecialExAction(builds[studentIndex], state.specialStates[studentIndex], second, entry.exActionKey);
+  if (studentIndex < 0 || skillSourceIndex < 0 || !builds[studentIndex] || !builds[skillSourceIndex]) return null;
+  const action = state.availableActions[studentIndex]?.find((candidate) => candidate.key === entry.exActionKey)
+    || state.availableActions[studentIndex]?.[0]
+    || resolveSpecialExAction(builds[studentIndex], state.specialStates[studentIndex], second, entry.exActionKey);
   const actionCost = state.actionCosts[studentIndex]?.find((candidate) => candidate.key === action.key)?.cost
     ?? state.nextCosts[studentIndex]
     ?? action.baseCost;
-  const extraLimit = builds[studentIndex].exCostEffects?.find((effect) => effect.type === "extraCostLimit");
+  const extraLimit = builds[skillSourceIndex].exCostEffects?.find((effect) => effect.type === "extraCostLimit");
   const requestedExtra = extraLimit
-    ? clamp(Number(entry.extraCostSpent) || 0, 0, costEffectValue(extraLimit, builds[studentIndex].exLevel))
+    ? clamp(Number(entry.extraCostSpent) || 0, 0, costEffectValue(extraLimit, builds[skillSourceIndex].exLevel))
     : 0;
   const actualExtra = Math.max(0, requestedExtra - (state.extraCostReductions[studentIndex] || 0));
   const baseCost = action.baseCost + requestedExtra;
@@ -1067,7 +1384,8 @@ function entryRuntimePresentation(phase: CostTrackPhase, settings: CostTrackSett
   const debtAllowance = state.debtAllowances[studentIndex] || 0;
   const active = state.active.has(studentIndex);
   const inHand = state.hand.includes(studentIndex);
-  const validTarget = hasValidSelectableTarget(entry, studentIndex, state.active, builds, action.targeting);
+  const copiedSkillReady = skillSourceIndex === studentIndex || state.copiedCards.get(studentIndex) === skillSourceIndex;
+  const validTarget = hasValidSelectableTarget(entry, studentIndex, state.active, builds, action.targeting, action.exactTargetCount, action.fixedTargetIndexes);
   const payment = resolveCostPayment(state.cost, actualCost, debtAllowance);
   const enoughCost = payment.enough;
   const loaned = payment.loaned;
@@ -1075,6 +1393,8 @@ function entryRuntimePresentation(phase: CostTrackPhase, settings: CostTrackSett
     ? "角色不在场"
     : !inHand
       ? "不在当前 1/2/3 出牌区"
+      : !copiedSkillReady
+        ? "复制技能尚未准备好，请放在复制留位事件之后"
       : !validTarget
         ? "尚未选择有效的技能对象"
         : !enoughCost
@@ -1093,7 +1413,7 @@ function entryRuntimePresentation(phase: CostTrackPhase, settings: CostTrackSett
     baseCost,
     actualCost,
     debtAllowance,
-    effectiveMode: action.forcedPlayMode || entry.playMode || "normal",
+    effectiveMode: state.copiedCards.has(studentIndex) ? "normal" : action.forcedPlayMode || entry.playMode || "normal",
     reduced: actualCost + 0.0005 < baseCost,
     loaned,
     legal: !problem,
@@ -1181,7 +1501,7 @@ function buildCostSimulation(phase: CostTrackPhase, settings: CostTrackSettings)
     const second = frameSecond(frame);
     if (frame > 0) {
       const previousSecond = frameSecond(frame - 1);
-      cost = Math.min(maxCost, cost + (second - previousSecond) * recoveryPerSecond(active, builds, settings, previousSecond, costRuntime.recoveryBuffs, legalPlayIds, specialStates));
+      cost = Math.min(maxCost, cost + (second - previousSecond) * recoveryPerSecond(active, builds, settings, previousSecond, costRuntime.recoveryBuffs, legalPlayIds, specialStates, costRuntime.nsSchedule));
     }
     const costBeforeEvents = cost;
     while (eventIndex < timed.length && timelineFrame(timed[eventIndex].second) <= frame) {
@@ -1219,15 +1539,17 @@ function buildCostSimulation(phase: CostTrackPhase, settings: CostTrackSettings)
       const entry = item.entry;
       if (!entry.kind || entry.kind === "play") {
         const cardIndex = findEntryStudentIndex(phase, entry);
-        const action = resolveSpecialExAction(builds[cardIndex], specialStates[cardIndex], item.second, entry.exActionKey);
+        const skillSourceIndex = findEntrySkillSourceIndex(phase, entry);
+        const action = resolveRuntimeExAction(cardIndex, builds, copiedCards, specialStates, item.second, entry.exActionKey);
         const spent = discountedExCost(runtimeBaseExCost(cardIndex, builds, copiedCards, specialStates, item.second, action.key), cardIndex, discounts)
-          + optionalExtraCost(entry, builds[cardIndex], cardIndex, extraCostDiscounts);
+          + optionalExtraCost(entry, builds[skillSourceIndex], cardIndex, extraCostDiscounts);
         const debtLimit = overloadAllowance(cardIndex, item.second, overloads);
         const payment = resolveCostPayment(cost, spent, debtLimit);
         const legal = cardIndex >= 0
           && active.has(cardIndex)
           && deck.slice(0, 3).includes(cardIndex)
-          && hasValidSelectableTarget(entry, cardIndex, active, builds, action.targeting)
+          && (skillSourceIndex === cardIndex || copiedCards.get(cardIndex) === skillSourceIndex)
+          && hasValidSelectableTarget(entry, cardIndex, active, builds, action.targeting, action.exactTargetCount, action.fixedTargetIndexes)
           && payment.enough;
         if (legal) {
           cost -= spent;
@@ -1235,8 +1557,8 @@ function buildCostSimulation(phase: CostTrackPhase, settings: CostTrackSettings)
           consumeDiscounts(cardIndex, discounts);
           consumeExtraCostDiscounts(cardIndex, extraCostDiscounts);
           notifySpecialStatesOfExPlay(builds, specialStates, cardIndex);
-          const specialMode = applySpecialCardOutcome(builds[cardIndex], specialStates[cardIndex], action, item.second);
-          const effectiveMode = specialMode || entry.playMode || "normal";
+          const specialMode = applySpecialCardOutcome(builds[cardIndex], specialStates[cardIndex], action, item.second, entry);
+          const effectiveMode = copiedCards.has(cardIndex) ? "normal" : specialMode || entry.playMode || "normal";
           if (effectiveMode === "copy" && Number.isInteger(entry.copyTargetIndex)) copiedCards.set(cardIndex, entry.copyTargetIndex!);
           if (effectiveMode !== "lock" && effectiveMode !== "copy") {
             rotatePlayedCard(deck, cardIndex);
@@ -1254,7 +1576,7 @@ function buildCostSimulation(phase: CostTrackPhase, settings: CostTrackSettings)
       eventIndex += 1;
     }
     if (Math.abs(cost - costBeforeEvents) > 0.000001) costJumps.set(frame, { before: costBeforeEvents, after: cost });
-    states[frame] = { cost, activeCount: active.size, recoveryPerSecond: recoveryPerSecond(active, builds, settings, second, costRuntime.recoveryBuffs, legalPlayIds, specialStates) };
+    states[frame] = { cost, activeCount: active.size, recoveryPerSecond: recoveryPerSecond(active, builds, settings, second, costRuntime.recoveryBuffs, legalPlayIds, specialStates, costRuntime.nsSchedule) };
   }
 
   const curveStep = Math.max(1, Math.floor(totalFrames / 480));
@@ -1297,6 +1619,16 @@ function findEntryStudentIndex(phase: CostTrackPhase, entry: CostTrackEntry) {
   return phase.students.findIndex((name) => name.trim() === cleanName);
 }
 
+function findEntrySkillSourceIndex(phase: CostTrackPhase, entry: CostTrackEntry) {
+  if (Number.isInteger(entry.skillSourceIndex) && entry.skillSourceIndex! >= 0 && entry.skillSourceIndex! < phase.students.length) return entry.skillSourceIndex!;
+  if (entry.playMode !== "copy" && entry.card.endsWith("（复制）")) {
+    const copiedName = entry.card.replace(/（复制）$/, "").trim();
+    const copiedIndex = phase.students.findIndex((name) => name.trim() === copiedName);
+    if (copiedIndex >= 0) return copiedIndex;
+  }
+  return findEntryStudentIndex(phase, entry);
+}
+
 function addTrackIssue(issues: TrackIssue[], entryIssues: Map<string, TrackIssue[]>, issue: TrackIssue) {
   issues.push(issue);
   if (!issue.entryId) return;
@@ -1308,6 +1640,7 @@ function addTrackIssue(issues: TrackIssue[], entryIssues: Map<string, TrackIssue
 export function validateCostTrackPhase(phase: CostTrackPhase): TrackValidation {
   const settings = normalizeCostTrackSettings(phase.costTrackSettings);
   const builds = normalizeStudentBuilds(phase.studentBuilds, phase.students);
+  const costRuntime = buildRuntimeCostEffects(phase, builds, settings.durationSeconds);
   const active = new Set(phase.students.map((name, index) => name.trim() ? index : -1).filter((index) => index >= 0));
   const deck = initialDeckOrder(phase);
   const entryIssues = new Map<string, TrackIssue[]>();
@@ -1336,7 +1669,7 @@ export function validateCostTrackPhase(phase: CostTrackPhase): TrackValidation {
     for (let frame = timelineFrame(cursor); frame < timelineFrame(item.second); frame += 1) {
       const start = frameSecond(frame);
       const end = Math.min(item.second, frameSecond(frame + 1));
-      cost = Math.min(maxCost, cost + Math.max(0, end - start) * recoveryPerSecond(active, builds, settings, start));
+      cost = Math.min(maxCost, cost + Math.max(0, end - start) * recoveryPerSecond(active, builds, settings, start, costRuntime.recoveryBuffs, new Set(), undefined, costRuntime.nsSchedule));
     }
     cursor = item.second;
     const currentFrame = timelineFrame(item.second);
@@ -1361,15 +1694,22 @@ export function validateCostTrackPhase(phase: CostTrackPhase): TrackValidation {
     const cardIndex = findEntryStudentIndex(phase, item.entry);
     const activeCard = cardIndex >= 0 && runtimeBefore.active.has(cardIndex);
     const inHand = activeCard && runtimeBefore.hand.includes(cardIndex);
+    const skillSourceIndex = findEntrySkillSourceIndex(phase, item.entry);
+    const copiedSkillReady = skillSourceIndex === cardIndex || runtimeBefore.copiedCards.get(cardIndex) === skillSourceIndex;
     if (!activeCard) {
       addTrackIssue(issues, entryIssues, { severity: "error", entryId: item.entry.id, message: "出牌角色不在当前队伍或已经退场" });
     } else if (!inHand) {
       addTrackIssue(issues, entryIssues, { severity: "error", entryId: item.entry.id, message: `${phase.students[cardIndex]} 不在当前出牌区 1/2/3` });
+    } else if (!copiedSkillReady) {
+      addTrackIssue(issues, entryIssues, { severity: "error", entryId: item.entry.id, message: "复制技能尚未准备好，请放在复制留位事件之后" });
     }
 
-    const action = resolveSpecialExAction(builds[cardIndex], runtimeBefore.specialStates[cardIndex], item.second, item.entry.exActionKey);
-    const extraLimit = builds[cardIndex]?.exCostEffects?.find((effect) => effect.type === "extraCostLimit");
-    const requestedExtra = extraLimit ? clamp(Number(item.entry.extraCostSpent) || 0, 0, costEffectValue(extraLimit, builds[cardIndex]?.exLevel ?? 1)) : 0;
+    const action = runtimeBefore.availableActions[cardIndex]?.find((candidate) => candidate.key === item.entry.exActionKey)
+      || runtimeBefore.availableActions[cardIndex]?.[0]
+      || resolveSpecialExAction(builds[cardIndex], runtimeBefore.specialStates[cardIndex], item.second, item.entry.exActionKey);
+    const skillBuild = builds[skillSourceIndex];
+    const extraLimit = skillBuild?.exCostEffects?.find((effect) => effect.type === "extraCostLimit");
+    const requestedExtra = extraLimit ? clamp(Number(item.entry.extraCostSpent) || 0, 0, costEffectValue(extraLimit, skillBuild?.exLevel ?? 1)) : 0;
     const spent = (runtimeBefore.actionCosts[cardIndex]?.find((candidate) => candidate.key === action.key)?.cost ?? runtimeBefore.nextCosts[cardIndex] ?? builds[cardIndex]?.exCost ?? 0)
       + Math.max(0, requestedExtra - (runtimeBefore.extraCostReductions[cardIndex] ?? 0));
     const debtAllowance = runtimeBefore.debtAllowances[cardIndex] ?? 0;
@@ -1380,7 +1720,7 @@ export function validateCostTrackPhase(phase: CostTrackPhase): TrackValidation {
     }
 
     let validCostTarget = true;
-    const skillTarget = selectableSkillTarget(builds[cardIndex], action.targeting);
+    const skillTarget = selectableSkillTarget(skillBuild, action.targeting);
     if (skillTarget?.scope === "selectedAlly") {
       const targetIndex = item.entry.effectTargetIndex;
       validCostTarget = Number.isInteger(targetIndex)
@@ -1391,14 +1731,27 @@ export function validateCostTrackPhase(phase: CostTrackPhase): TrackValidation {
       const limit = skillTarget.count ?? 3;
       const targets = [...new Set(item.entry.effectTargetIndexes || [])]
         .filter((index) => runtimeBefore.active.has(index) && (!skillTarget.excludesSelf || index !== cardIndex) && builds[index]?.position === "striker");
-      validCostTarget = targets.length > 0 && targets.length <= limit;
-      if (!validCostTarget) addTrackIssue(issues, entryIssues, { severity: "error", entryId: item.entry.id, message: `EX 技能需要选择 1 至 ${limit} 名有效前锋` });
+      const fixedTargets = action.fixedTargetIndexes || [];
+      validCostTarget = fixedTargets.length > 0
+        ? targets.length === fixedTargets.length && targets.every((index) => fixedTargets.includes(index))
+        : action.exactTargetCount !== undefined
+          ? targets.length === action.exactTargetCount
+          : targets.length > 0 && targets.length <= limit;
+      if (!validCostTarget) addTrackIssue(issues, entryIssues, {
+        severity: "error",
+        entryId: item.entry.id,
+        message: fixedTargets.length > 0
+          ? `EX 技能对象必须是首次指定的好友：${fixedTargets.map((index) => builds[index]?.name || `角色${index + 1}`).join("、")}`
+          : action.exactTargetCount !== undefined
+          ? `EX 技能需要恰好选择 ${action.exactTargetCount} 名有效前锋`
+          : `EX 技能需要选择 1 至 ${limit} 名有效前锋`
+      });
     }
 
-    const legalPlay = activeCard && inHand && enoughCost && validCostTarget;
+    const legalPlay = activeCard && inHand && copiedSkillReady && enoughCost && validCostTarget;
     if (legalPlay) {
       cost = runtimeBefore.cost - spent;
-      const effectiveMode = action.forcedPlayMode || item.entry.playMode || "normal";
+      const effectiveMode = runtimeBefore.copiedCards.has(cardIndex) ? "normal" : action.forcedPlayMode || item.entry.playMode || "normal";
       if (effectiveMode === "copy") {
         if (!Number.isInteger(item.entry.copyTargetIndex) || item.entry.copyTargetIndex === cardIndex || !active.has(item.entry.copyTargetIndex!)) {
           addTrackIssue(issues, entryIssues, { severity: "error", entryId: item.entry.id, message: "复制留位缺少有效的其他角色目标" });
@@ -1414,21 +1767,25 @@ export function validateCostTrackPhase(phase: CostTrackPhase): TrackValidation {
 
 export function TimelineCostTracks({
   phase,
+  textPreview,
   onSettingsChange,
   onEntryChange,
   onEntryCreate,
   onSortEntries,
   onStudentBuildsChange,
+  onRosterSizeChange,
   onDeckOrderChange,
   onMarkerCreate,
   onEntryDelete
 }: {
   phase: CostTrackPhase;
+  textPreview: string;
   onSettingsChange: (settings: CostTrackSettings) => void;
   onEntryChange: (id: string, patch: Partial<CostTrackEntry>) => void;
-  onEntryCreate: (cardIndex: number, timelineSecond: number, costSpent: number, effectDurationSeconds: number, playMode: CostTrackEntry["playMode"], copyTargetIndex?: number, cardLabel?: string, effectTargetIndex?: number, exActionKey?: string) => void;
+  onEntryCreate: (cardIndex: number, timelineSecond: number, costSpent: number, effectDurationSeconds: number, playMode: CostTrackEntry["playMode"], copyTargetIndex?: number, cardLabel?: string, effectTargetIndex?: number, effectTargetIndexes?: number[], exActionKey?: string, skillSourceIndex?: number) => void;
   onSortEntries: () => void;
   onStudentBuildsChange: (builds: TimelineStudentBuild[]) => void;
+  onRosterSizeChange: (size: number) => void;
   onDeckOrderChange: (selectedCards: number[], deckOrder: number[]) => void;
   onMarkerCreate: (kind: "transition" | "retreat" | "death", timelineSecond: number, cardIndex?: number) => void;
   onEntryDelete: (id: string) => void;
@@ -1442,25 +1799,37 @@ export function TimelineCostTracks({
   const [draftPlayMode, setDraftPlayMode] = useState<"normal" | "lock" | "copy">("normal");
   const [draftCopyTargetIndex, setDraftCopyTargetIndex] = useState(0);
   const [draftEffectTargetIndex, setDraftEffectTargetIndex] = useState(0);
+  const [draftEffectTargetIndexes, setDraftEffectTargetIndexes] = useState<number[]>([]);
   const [draftActionKeys, setDraftActionKeys] = useState<Record<number, string>>({});
   const [deathTargetIndex, setDeathTargetIndex] = useState(0);
   const [commitMessage, setCommitMessage] = useState("选择学生素材，再在合法时间点放入对应轨道");
   const [hoverPoint, setHoverPoint] = useState<{ second: number; clientX: number; clientY: number } | null>(null);
   const [pixelsPerSecond, setPixelsPerSecond] = useState(7);
+  const [setupExpanded, setSetupExpanded] = useState(true);
+  const [showNsTracks, setShowNsTracks] = useState(true);
+  const [showTextPreview, setShowTextPreview] = useState(true);
+  const [inspectorView, setInspectorView] = useState<"event" | "calculator">("event");
+  const [eventManagerExpanded, setEventManagerExpanded] = useState(false);
+  const [nsDelayTargetSequence, setNsDelayTargetSequence] = useState<number | "auto">("auto");
+  const [nsTimelineDrag, setNsTimelineDrag] = useState<NsTimelineDrag | null>(null);
+  const nsTimelineDragRef = useRef<NsTimelineDrag | null>(null);
   const dragFrame = useRef<number | null>(null);
   const scrollShellRef = useRef<HTMLDivElement | null>(null);
   const duration = settings.durationSeconds;
   const safePlayhead = snapTimelineSecond(playhead, duration);
+  const timelineRuntime = useMemo(() => buildRuntimeCostEffects(phase, builds, duration), [phase, builds, duration]);
   const rosterS4Count = builds.filter((build) => build.name.trim() && build.position === "special" && build.weaponStar >= 4).length;
   const maxCost = Math.min(11, 10 + Math.max(settings.specialS4Count, rosterS4Count) * 0.5);
   const initialMembers = phase.students.filter((name) => name.trim()).length;
+  const rosterSize = Math.max(1, Math.min(6, Math.round(phase.rosterSize ?? initialMembers)));
   const initialActive = new Set(builds.map((build, index) => build.name.trim() ? index : -1).filter((index) => index >= 0));
-  const initialRecovery = recoveryPerSecond(initialActive, builds, settings, 0);
+  const initialRecovery = recoveryPerSecond(initialActive, builds, settings, 0, timelineRuntime.recoveryBuffs, new Set(), undefined, timelineRuntime.nsSchedule);
   const selectedBuild = builds[selectedStudentIndex];
   const selectedDatabaseStudent = selectedBuild?.studentId ? studentDatabase.find((student) => student.id === selectedBuild.studentId) || null : null;
   const selectedEntry = phase.entries.find((entry) => entry.id === selectedEntryId) || null;
   const selectedEntryStudentIndex = selectedEntry ? findEntryStudentIndex(phase, selectedEntry) : -1;
-  const selectedEntryBuild = selectedEntryStudentIndex >= 0 ? builds[selectedEntryStudentIndex] : undefined;
+  const selectedEntrySkillSourceIndex = selectedEntry ? findEntrySkillSourceIndex(phase, selectedEntry) : -1;
+  const selectedEntryBuild = selectedEntrySkillSourceIndex >= 0 ? builds[selectedEntrySkillSourceIndex] : undefined;
   const selectedEntryConditionalGrant = selectedEntryBuild?.exCostEffects?.find((effect) => effect.type === "directGrant" && effect.formula === "scaledByCondition");
   const selectedEntryExtraCost = selectedEntryBuild?.exCostEffects?.find((effect) => effect.type === "extraCostLimit");
   const selectedEntryPresentation = useMemo(
@@ -1490,7 +1859,7 @@ export function TimelineCostTracks({
   const simulation = useMemo(() => buildCostSimulation(deferredPhase, deferredSettings), [deferredPhase, deferredSettings]);
   const playheadRuntime = useMemo(() => trackStateAt(phase, settings, safePlayhead), [phase, safePlayhead, settings]);
   const hoverRuntime = useMemo(() => hoverPoint ? trackStateAt(phase, settings, hoverPoint.second) : null, [hoverPoint, phase, settings]);
-  const automaticCostEffectNotices = useMemo(() => buildRuntimeCostEffects(phase, builds, duration).events
+  const automaticCostEffectNotices = useMemo(() => timelineRuntime.events
     .filter((event) => !event.sourceEntryId
       && event.second > safePlayhead
       && event.second <= Math.min(duration, safePlayhead + 5)
@@ -1500,7 +1869,7 @@ export function TimelineCostTracks({
       const value = runtimeCostEffectValue(event.effect, event.level, event.conditionCount);
       const amount = event.effect.type === "costDiscountPercent" ? `${Math.abs(value)}%` : `${Math.abs(value)} COST`;
       return `${builds[event.sourceIndex]?.name || "学生"}将在 ${formatFrameSecond(event.second)}s 生效：${TARGET_SCOPE_LABELS[event.effect.target.scope] || "指定对象"}下一次 EX -${amount}`;
-    }), [phase, builds, duration, safePlayhead]);
+    }), [timelineRuntime, builds, duration, safePlayhead]);
   const chartPoints = simulation.curve.map((point) => `${point.second / duration * 1000},${250 - point.cost / maxCost * 220}`).join(" ");
   const selectedEntryIssues = selectedEntry ? validation.entryIssues.get(selectedEntry.id) || [] : [];
   const canvasWidth = Math.max(920, Math.round(duration * pixelsPerSecond + TRACK_LABEL_WIDTH));
@@ -1514,12 +1883,16 @@ export function TimelineCostTracks({
     return studentDatabase.filter((student) => [student.name, student.pathName, student.school].some((value) => value.toLocaleLowerCase("zh-CN").includes(query))).slice(0, 30);
   }, [studentSearch]);
 
+  useEffect(() => {
+    if (selectedStudentIndex >= rosterSize) setSelectedStudentIndex(rosterSize - 1);
+  }, [rosterSize, selectedStudentIndex]);
+
   function chooseStudent(student: StudentDatabaseEntry) {
     const index = selectedStudentIndex;
     onStudentBuildsChange(builds.map((build, buildIndex) => buildIndex === index
       ? createStudentBuildFromDatabase(student, build, duration)
       : build));
-    setStudentSearch(student.name);
+    setStudentSearch("");
   }
 
   function toggleDeckStudent(index: number) {
@@ -1565,6 +1938,86 @@ export function TimelineCostTracks({
     patchBuild(index, { skills: { ...build.skills, [kind]: normalizeSkillTrack({ ...build.skills[kind], ...patch }, kind) } });
   }
 
+  function setNsTimelineDelay(index: number, sequence: number, delaySeconds: number) {
+    const skill = builds[index].skills.ns;
+    const targetWindow = timelineRuntime.nsSchedule.find((window) => window.studentIndex === index && window.sequence === sequence);
+    if (!targetWindow) return;
+    const nextDelay = frameSecond(timelineFrame(Math.max(0, delaySeconds)));
+    const preserved = (skill.nsDelayPoints || []).filter((point) => point.targetSequence !== sequence);
+    patchSkill(index, "ns", {
+      nsDelayPoints: nextDelay > 0
+        ? [...preserved, {
+            id: `ns-drag-${index}-${sequence}`,
+            atSecond: targetWindow.plannedTrigger,
+            delaySeconds: nextDelay,
+            reason: "时间轴拖动",
+            targetSequence: sequence
+          }]
+        : preserved
+    });
+    setCommitMessage(nextDelay > 0
+      ? `已将 ${builds[index].name || `角色${index + 1}`} 第 ${sequence} 次及后续 NS 顺延 ${formatFrameSecond(nextDelay)}s`
+      : `已清除 ${builds[index].name || `角色${index + 1}`} 第 ${sequence} 次的手动顺延`);
+  }
+
+  function beginNsTimelineDrag(event: React.PointerEvent<HTMLButtonElement>, window: NsScheduleWindow) {
+    event.stopPropagation();
+    const baseOwnDelay = (builds[window.studentIndex].skills.ns.nsDelayPoints || [])
+      .filter((point) => point.targetSequence === window.sequence)
+      .reduce((sum, point) => sum + point.delaySeconds, 0);
+    const next: NsTimelineDrag = {
+      studentIndex: window.studentIndex,
+      sequence: window.sequence,
+      pointerId: event.pointerId,
+      startClientX: event.clientX,
+      startActionSecond: window.actionStart,
+      baseOwnDelay,
+      previewOwnDelay: baseOwnDelay,
+      previewActionSecond: window.actionStart,
+      moved: false
+    };
+    event.currentTarget.setPointerCapture(event.pointerId);
+    nsTimelineDragRef.current = next;
+    setNsTimelineDrag(next);
+    setSelectedStudentIndex(window.studentIndex);
+    setNsDelayTargetSequence(window.sequence);
+    setPlayhead(window.actionStart);
+  }
+
+  function moveNsTimelineDrag(event: React.PointerEvent<HTMLButtonElement>) {
+    const current = nsTimelineDragRef.current;
+    if (!current || current.pointerId !== event.pointerId) return;
+    event.stopPropagation();
+    const surface = event.currentTarget.closest(".cost-ns-lane-surface") as HTMLElement | null;
+    if (!surface) return;
+    const width = surface.getBoundingClientRect().width;
+    if (width <= 0) return;
+    const rawDelta = (event.clientX - current.startClientX) / width * duration;
+    const snappedDelta = Math.round(rawDelta * 30) / 30;
+    const previewOwnDelay = frameSecond(timelineFrame(Math.max(0, current.baseOwnDelay + snappedDelta)));
+    const appliedDelta = previewOwnDelay - current.baseOwnDelay;
+    const next: NsTimelineDrag = {
+      ...current,
+      previewOwnDelay,
+      previewActionSecond: snapTimelineSecond(clamp(current.startActionSecond + appliedDelta, 0, duration), duration),
+      moved: current.moved || Math.abs(event.clientX - current.startClientX) >= 2
+    };
+    nsTimelineDragRef.current = next;
+    setNsTimelineDrag(next);
+    setPlayhead(next.previewActionSecond);
+  }
+
+  function finishNsTimelineDrag(event: React.PointerEvent<HTMLButtonElement>) {
+    const current = nsTimelineDragRef.current;
+    if (!current || current.pointerId !== event.pointerId) return;
+    event.stopPropagation();
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+    if (current.moved) setNsTimelineDelay(current.studentIndex, current.sequence, current.previewOwnDelay);
+    else setCommitMessage(`已选中 ${builds[current.studentIndex].name || `角色${current.studentIndex + 1}`} 第 ${current.sequence} 次 NS；按住深色动作段水平拖动即可顺延`);
+    nsTimelineDragRef.current = null;
+    setNsTimelineDrag(null);
+  }
+
   function changeSkillLevel(index: number, kind: SkillTrackKind, level: number) {
     const skill = builds[index].skills[kind];
     const values = skill.recoveryValues || [];
@@ -1577,7 +2030,9 @@ export function TimelineCostTracks({
     if (!entry.kind || entry.kind === "play") {
       const cardIndex = findEntryStudentIndex(phase, entry);
       const state = trackStateAt(phase, settings, next, entry.id);
-      const action = resolveSpecialExAction(builds[cardIndex], state.specialStates[cardIndex], next, entry.exActionKey);
+      const action = state.availableActions[cardIndex]?.find((candidate) => candidate.key === entry.exActionKey)
+        || state.availableActions[cardIndex]?.[0]
+        || resolveSpecialExAction(builds[cardIndex], state.specialStates[cardIndex], next, entry.exActionKey);
       spent = selectedActionCost(state, cardIndex, action);
       if (!state.active.has(cardIndex)) {
         setCommitMessage("不能移动：该学生在目标时间点未上阵或已经退场");
@@ -1636,9 +2091,17 @@ export function TimelineCostTracks({
     setHoverPoint({ second, clientX: event.clientX, clientY: event.clientY });
   }
 
+  function focusEntry(entry: CostTrackEntry, second: number) {
+    setSelectedEntryId(entry.id);
+    setPlayhead(second);
+    setInspectorView("event");
+  }
+
   function beginDrag(event: React.PointerEvent<HTMLButtonElement>, entry: CostTrackEntry) {
     event.preventDefault();
     event.stopPropagation();
+    const second = resolveEntrySecond(entry, duration);
+    if (second !== null) focusEntry(entry, second);
     const surface = event.currentTarget.parentElement;
     if (!surface) return;
     const rect = surface.getBoundingClientRect();
@@ -1676,39 +2139,54 @@ export function TimelineCostTracks({
     const state = trackStateAt(phase, settings, second);
     const action = selectedAction(state, cardIndex);
     const problem = placementProblem(cardIndex, second, action?.key);
-    if (problem) {
-      setCommitMessage(`无法出牌：${problem}`);
-      return;
-    }
     const build = builds[cardIndex];
-    const playMode = action?.forcedPlayMode || (recommendedPlayMode(build) === "copy" ? "copy" : draftPlayMode);
-    if (playMode === "copy" && (draftCopyTargetIndex === cardIndex || !state.active.has(draftCopyTargetIndex))) {
-      setCommitMessage("复制留位必须选择另一位仍在场的学生");
-      return;
-    }
-    const skillTarget = selectableSkillTarget(build, action?.targeting);
-    if (skillTarget?.scope === "selectedAlly" && (!state.active.has(draftEffectTargetIndex) || (skillTarget.excludesSelf && draftEffectTargetIndex === cardIndex))) {
-      setCommitMessage(`${build.name} 的 EX 技能需要选择一位有效的友方目标`);
-      return;
-    }
+    if (!build?.name.trim()) return;
     const copiedIndex = state.copiedCards.get(cardIndex);
+    const skillSourceIndex = copiedIndex ?? cardIndex;
+    const skillBuild = builds[skillSourceIndex];
+    const playMode = copiedIndex !== undefined ? "normal" : action?.forcedPlayMode || (recommendedPlayMode(build) === "copy" ? "copy" : draftPlayMode);
+    const planningWarnings: string[] = problem ? [problem] : [];
+    if (playMode === "copy" && (draftCopyTargetIndex === cardIndex || !state.active.has(draftCopyTargetIndex))) planningWarnings.push("复制留位缺少有效的其他角色目标");
+    const skillTarget = selectableSkillTarget(skillBuild, action?.targeting);
+    if (skillTarget?.scope === "selectedAlly" && (!state.active.has(draftEffectTargetIndex) || (skillTarget.excludesSelf && draftEffectTargetIndex === cardIndex))) planningWarnings.push(`${build.name} 的 EX 技能尚未选择有效友方目标`);
+    let effectTargetIndexes = draftEffectTargetIndexes;
+    if (build.studentId === SPECIAL_STUDENT_IDS.ibukiSwimsuit && action?.key === "friendBuff") {
+      effectTargetIndexes = state.specialStates[cardIndex]?.ibukiFriendIndexes || [];
+    }
+    if (skillTarget?.scope === "selectedStrikers") {
+      const limit = skillTarget.count ?? 3;
+      effectTargetIndexes = [...new Set(effectTargetIndexes)]
+        .filter((index) => state.active.has(index) && builds[index]?.position === "striker" && (!skillTarget.excludesSelf || index !== cardIndex))
+        .slice(0, limit);
+      const required = action?.exactTargetCount;
+      if ((required !== undefined && effectTargetIndexes.length !== required) || (required === undefined && effectTargetIndexes.length === 0)) {
+        planningWarnings.push(required !== undefined
+          ? `${build.name} 的 ${action?.label || "EX"} 必须选择恰好 ${required} 名前锋`
+          : `${build.name} 的 EX 技能需要至少选择一名前锋目标`);
+      }
+    }
     const cardLabel = playMode === "copy"
       ? `${build.name}复制给${builds[draftCopyTargetIndex]?.name || `角色${draftCopyTargetIndex + 1}`}`
       : copiedIndex === undefined ? build.name : `${builds[copiedIndex]?.name || `角色${copiedIndex + 1}`}（复制）`;
     const actualCost = selectedActionCost(state, cardIndex, action);
-    onEntryCreate(cardIndex, second, actualCost, build.exDurationSeconds, playMode, playMode === "copy" ? draftCopyTargetIndex : undefined, cardLabel, skillTarget?.scope === "selectedAlly" ? draftEffectTargetIndex : undefined, action?.key);
-    setCommitMessage(`${build.name} · ${action?.label || "EX"} 已放入 ${formatCountdown(duration - second)}，消耗 ${actualCost} COST`);
+    onEntryCreate(cardIndex, second, actualCost, action?.effectDurationSeconds ?? skillBuild.exDurationSeconds, playMode, playMode === "copy" ? draftCopyTargetIndex : undefined, cardLabel, skillTarget?.scope === "selectedAlly" ? draftEffectTargetIndex : undefined, skillTarget?.scope === "selectedStrikers" ? effectTargetIndexes : undefined, action?.key, skillSourceIndex);
+    setCommitMessage(planningWarnings.length > 0
+      ? `${cardLabel} 已自由放置：${planningWarnings.join("；")}`
+      : `${cardLabel} · ${action?.label || "EX"} 已放入 ${formatCountdown(duration - second)}，消耗 ${actualCost} COST`);
   }
 
   function dropMaterial(event: React.DragEvent<HTMLDivElement>, laneStudentIndex: number) {
     event.preventDefault();
     const cardIndex = Number(event.dataTransfer.getData("application/x-bamt-card"));
-    if (!Number.isInteger(cardIndex) || cardIndex !== laneStudentIndex) {
-      setCommitMessage("请把学生素材放到同色的学生轨道");
+    const rect = event.currentTarget.getBoundingClientRect();
+    const second = snapTimelineSecond((event.clientX - rect.left) / rect.width * duration, duration);
+    const runtime = trackStateAt(phase, settings, second);
+    const skillSourceIndex = Number.isInteger(cardIndex) ? runtime.copiedCards.get(cardIndex) ?? cardIndex : -1;
+    if (!Number.isInteger(cardIndex) || skillSourceIndex !== laneStudentIndex) {
+      setCommitMessage("请把素材放到实际释放该技能的学生轨道");
       return;
     }
-    const rect = event.currentTarget.getBoundingClientRect();
-    createMaterial(cardIndex, snapTimelineSecond((event.clientX - rect.left) / rect.width * duration, duration));
+    createMaterial(cardIndex, second);
   }
 
   function addMaterialAtPlayhead(cardIndex: number) {
@@ -1726,27 +2204,58 @@ export function TimelineCostTracks({
 
   const rulerMarks = Array.from({ length: 9 }, (_, index) => duration * index / 8);
   const costMarks = Array.from({ length: Math.floor(maxCost) + 1 }, (_, index) => index);
-  const nsWindows = builds.flatMap((build, studentIndex) => {
-    const skill = build.skills.ns;
-    if (!build.name.trim() || skill.timingMode === "always" || skill.timingMode === "event") return [];
-    if (skill.timingMode === "manual") {
-      const start = snapTimelineSecond(skill.firstTriggerSeconds, duration);
-      const end = snapTimelineSecond(Math.min(duration, skill.firstTriggerSeconds + skill.durationSeconds), duration);
-      return end > start ? [{ studentIndex, start, end, sequence: 1 }] : [];
-    }
-    if (skill.intervalSeconds <= 0) return [];
-    const windows: Array<{ studentIndex: number; start: number; end: number; sequence: number }> = [];
-    for (let start = skill.firstTriggerSeconds, sequence = 1; start < duration; start += skill.intervalSeconds, sequence += 1) {
+  const ibukiNsWindows: NsScheduleWindow[] = builds.flatMap((build, studentIndex) => {
+    if (!build.name.trim() || build.studentId !== SPECIAL_STUDENT_IDS.ibukiSwimsuit) return [];
+    const initialEntry = timedEntries.find(({ entry }) => findEntryStudentIndex(phase, entry) === studentIndex
+      && entry.exActionKey === "chooseFriends"
+      && entryRuntimeMap.get(entry.id)?.legal);
+    if (!initialEntry) return [];
+    const windows: NsScheduleWindow[] = [];
+    for (let start = initialEntry.second + 30, sequence = 1; start < duration; start += 30, sequence += 1) {
+      const runtime = trackStateAt(phase, settings, start);
+      const ibukiState = runtime.specialStates[studentIndex];
+      if (!ibukiState?.ibukiInitialized) continue;
+      const effectDuration = ibukiState.ibukiShellFlower ? 25 : 20;
       const snappedStart = snapTimelineSecond(start, duration);
-      const end = snapTimelineSecond(Math.min(duration, start + skill.durationSeconds), duration);
-      if (end > snappedStart) windows.push({ studentIndex, start: snappedStart, end, sequence });
-      if (windows.length > 200) break;
+      const effectEnd = snapTimelineSecond(Math.min(duration, start + effectDuration), duration);
+      if (effectEnd <= snappedStart) continue;
+      windows.push({
+        studentIndex,
+        sequence,
+        plannedTrigger: snappedStart,
+        actionStart: snappedStart,
+        actionEnd: snappedStart,
+        applicationStart: snappedStart,
+        effectEnd,
+        cancelled: false,
+        deferredBy: 0,
+        delayReasons: ["伊吹（泳装）特殊状态周期"],
+        actionTimingKnown: false,
+        applicationTimingKnown: false
+      });
     }
     return windows;
   });
+  const nsWindows = [...timelineRuntime.nsSchedule, ...ibukiNsWindows]
+    .sort((left, right) => left.plannedTrigger - right.plannedTrigger || left.studentIndex - right.studentIndex);
 
   return (
     <div className="cost-track-workspace">
+      <section className="cost-workbench-bar">
+        <div className="cost-workbench-title">
+          <span>剪辑工作台</span>
+          <strong>{phase.title}</strong>
+          <small>{initialMembers} 人 · {formatCountdown(duration)} · COST 上限 {maxCost.toFixed(1).replace(".0", "")}</small>
+        </div>
+        <div className="cost-workbench-actions" aria-label="时间轴工作区显示选项">
+          <button className={setupExpanded ? "active" : ""} onClick={() => setSetupExpanded((current) => !current)}><Settings2 size={16} />{setupExpanded ? "收起编成" : "编成与规则"}</button>
+          <button className={showNsTracks ? "active" : ""} onClick={() => setShowNsTracks((current) => !current)}><Clock3 size={16} />NS 参考轨</button>
+          <button className={showTextPreview ? "active" : ""} onClick={() => setShowTextPreview((current) => !current)}><Copy size={16} />文字轴</button>
+          <button className={eventManagerExpanded ? "active" : ""} onClick={() => setEventManagerExpanded((current) => !current)}><GripVertical size={16} />全部事件</button>
+        </div>
+      </section>
+
+      {setupExpanded && <div className="cost-track-setup-drawer">
       <section className="cost-track-settings">
         <div className="cost-track-heading">
           <div>
@@ -1780,7 +2289,14 @@ export function TimelineCostTracks({
       <section className="cost-roster-panel">
         <div className="cost-track-heading">
           <div><p className="eyebrow">Initial Formation</p><h3>初始角色编成</h3></div>
-          <span className="cost-track-step-badge"><Clock3 size={15} />30 帧吸附：0.033 / 0.066 / 0.100s</span>
+          <div className="formation-heading-tools">
+            <label className="formation-size-control">编成人数
+              <select value={rosterSize} onChange={(event) => onRosterSizeChange(Number(event.target.value))}>
+                {[1, 2, 3, 4, 5, 6].map((size) => <option key={size} value={size}>{size} 人</option>)}
+              </select>
+            </label>
+            <span className="cost-track-step-badge"><Clock3 size={15} />30 帧吸附：0.033 / 0.066 / 0.100s</span>
+          </div>
         </div>
         <div className="student-database-picker">
           <div className="student-database-search">
@@ -1796,6 +2312,11 @@ export function TimelineCostTracks({
             </button>)}
           </div>
           <p>数据快照：{new Date(studentDatabaseMeta.generatedAt).toLocaleDateString("zh-CN")} · 动作帧、生效帧、效果持续时间与周期已分别保存；事件触发 NS 需要手动放置。<a href={studentDatabaseMeta.source} target="_blank" rel="noreferrer">数据来源</a></p>
+          <div className="student-timing-coverage" title="未知的首次生效帧不会用技能覆盖时间代替，需在角色编成中手动校准">
+            <span>动作动画：EX {studentDatabaseTimingCoverage.exAction}/{studentDatabaseTimingCoverage.total} · NS {studentDatabaseTimingCoverage.nsAction}/{studentDatabaseTimingCoverage.total}</span>
+            <span>首次实际生效：EX {studentDatabaseTimingCoverage.exFirstApplication}/{studentDatabaseTimingCoverage.total} · NS {studentDatabaseTimingCoverage.nsFirstApplication}/{studentDatabaseTimingCoverage.total}</span>
+            <em>缺失项保持“未知”，不会拿效果持续时间冒充动作帧。</em>
+          </div>
         </div>
         {selectedDatabaseStudent && selectedBuild && <div className="student-skill-preview">
           <header className="student-skill-preview-identity">
@@ -1829,7 +2350,7 @@ export function TimelineCostTracks({
           </div>
         </div>}
         <div className="cost-roster-grid" aria-label="角色编成与技能等级">
-          {builds.map((build, index) => (
+          {builds.slice(0, rosterSize).map((build, index) => (
             <div className={`cost-roster-card ${selectedStudentIndex === index ? "selected" : ""} ${build.name.trim() ? "" : "inactive"}`} style={studentColorStyle(index)} key={index}>
               <button className="cost-roster-card-head" onClick={() => setSelectedStudentIndex(index)}>
                 {build.studentIconUrl ? <img src={build.studentIconUrl} alt="" loading="lazy" referrerPolicy="no-referrer" /> : <span>{index + 1}</span>}<strong>{build.name.trim() || "未上阵"}</strong><small>{build.name.trim() ? (build.position === "striker" ? "STRIKER" : "SPECIAL") : "EMPTY"}</small><Settings2 size={16} />
@@ -1843,7 +2364,9 @@ export function TimelineCostTracks({
               <div className="cost-roster-skill-levels">
                 <label>EX<select value={build.exLevel} onChange={(event) => patchBuild(index, { exLevel: Number(event.target.value) })}>{[1, 2, 3, 4, 5].map((level) => <option key={level}>{level}</option>)}</select></label>
                 <label>EX 费用<input type="number" min="0" max="11" step="0.1" value={build.exCost} onChange={(event) => patchBuild(index, { exCost: clampNumber(event.target.value, 0, 11, 3) })} /></label>
-                <label title={build.exActionSeconds != null || build.exFirstApplicationSeconds != null ? `数据库动作 ${build.exActionSeconds == null ? "未知" : `${formatFrameSecond(build.exActionSeconds)}s`}；首次生效 ${build.exFirstApplicationSeconds == null ? "未知" : `${formatFrameSecond(build.exFirstApplicationSeconds)}s`}` : undefined}>EX 效果持续<input type="number" min="0" max={duration} step={TIMELINE_STEP_SECONDS} value={build.exDurationSeconds} onChange={(event) => patchBuild(index, { exDurationSeconds: snapTimelineSecond(Number(event.target.value), duration) })} /></label>
+                <label title="从按下 EX 到动作动画结束；不是增益、伤害或召唤物的覆盖时间">EX 动画总时长<input type="number" min="0" max={duration} step={TIMELINE_STEP_SECONDS} value={build.exActionSeconds ?? ""} placeholder="未知" onChange={(event) => patchBuild(index, { exActionSeconds: event.target.value === "" ? null : snapTimelineSecond(Number(event.target.value), duration) })} /></label>
+                <label title="从按下 EX 到技能第一次实际生效；用于判断 NS 是否已来得及生效">EX 首次生效<input type="number" min="0" max={duration} step={TIMELINE_STEP_SECONDS} value={build.exFirstApplicationSeconds ?? ""} placeholder="未知" onChange={(event) => patchBuild(index, { exFirstApplicationSeconds: event.target.value === "" ? null : snapTimelineSecond(Number(event.target.value), duration) })} /></label>
+                <label title="技能效果在首次生效后持续多久；不参与动作互斥判断">EX 效果持续<input type="number" min="0" max={duration} step={TIMELINE_STEP_SECONDS} value={build.exDurationSeconds} onChange={(event) => patchBuild(index, { exDurationSeconds: snapTimelineSecond(Number(event.target.value), duration) })} /></label>
                 {(["ns", "ps", "ss"] as SkillTrackKind[]).map((kind) => <label key={kind}>{kind.toUpperCase()}<select value={build.skills[kind].level} onChange={(event) => changeSkillLevel(index, kind, Number(event.target.value))}>{Array.from({ length: 10 }, (_, level) => <option key={level + 1}>{level + 1}</option>)}</select></label>)}
                 <label className="recovery-field">恢复力<input type="number" min="0" max="10000" step="1" value={build.baseRecovery} onChange={(event) => patchBuild(index, { baseRecovery: Number(event.target.value) })} /></label>
               </div>
@@ -1886,7 +2409,11 @@ export function TimelineCostTracks({
                       {selectedBuild.gearNsCostEffects!.map((effect, effectIndex) => <span key={`${effect.type}-${effectIndex}`}><Coins size={13} />{databaseCostEffect(effect, skill.level)}</span>)}
                     </div>}
                     {skill.triggerLabel && <p className="cost-skill-trigger-note">数据库触发：{skill.triggerLabel}</p>}
-                    {(skill.actionSeconds != null || skill.firstApplicationSeconds != null) && <p className="cost-skill-timing-note">{skill.actionSeconds != null ? `动作 ${formatFrameSecond(skill.actionSeconds)}s` : "动作未知"} · {skill.firstApplicationSeconds != null ? `首次生效 ${formatFrameSecond(skill.firstApplicationSeconds)}s` : "首次生效帧未知"}</p>}
+                    <p className={`cost-skill-timing-note ${skill.actionSeconds == null || skill.firstApplicationSeconds == null ? "unknown" : ""}`}>{skill.actionSeconds != null ? `动画总时长 ${formatFrameSecond(skill.actionSeconds)}s` : "动画总时长未知"} · {skill.firstApplicationSeconds != null ? `首次生效 ${formatFrameSecond(skill.firstApplicationSeconds)}s` : "首次生效帧未知"} · 效果覆盖 {formatFrameSecond(skill.durationSeconds)}s</p>
+                    {kind === "ns" && <div className="cost-skill-timing-grid">
+                      <label title="NS 从开始动作到动作动画结束；不是效果覆盖时间">NS 动画总时长<input type="number" min="0" max={duration} step={TIMELINE_STEP_SECONDS} value={skill.actionSeconds ?? ""} placeholder="未知" onChange={(event) => patchSkill(selectedStudentIndex, kind, { actionSeconds: event.target.value === "" ? null : snapTimelineSecond(Number(event.target.value), duration) })} /></label>
+                      <label title="NS 从开始动作到第一次实际生效；EX 在此之前开始会打断本轮 NS">NS 首次生效<input type="number" min="0" max={duration} step={TIMELINE_STEP_SECONDS} value={skill.firstApplicationSeconds ?? ""} placeholder="未知" onChange={(event) => patchSkill(selectedStudentIndex, kind, { firstApplicationSeconds: event.target.value === "" ? null : snapTimelineSecond(Number(event.target.value), duration) })} /></label>
+                    </div>}
                     <label>覆盖方式<select value={skill.timingMode} onChange={(event) => patchSkill(selectedStudentIndex, kind, { timingMode: event.target.value as SkillTimingMode })}><option value="always">全程常驻</option><option value="interval">固定周期</option><option value="manual">单次覆盖</option><option value="event">事件触发 / 手动放置</option></select></label>
                     {skill.timingMode !== "always" && skill.timingMode !== "event" && <label>首次触发（经过秒）<input type="number" min="0" max={duration} step={TIMELINE_STEP_SECONDS} value={skill.firstTriggerSeconds} onChange={(event) => patchSkill(selectedStudentIndex, kind, { firstTriggerSeconds: snapTimelineSecond(Number(event.target.value), duration) })} /></label>}
                     {skill.timingMode === "interval" && <label>触发周期（秒）<input type="number" min="0" max={duration} step={TIMELINE_STEP_SECONDS} value={skill.intervalSeconds} onChange={(event) => patchSkill(selectedStudentIndex, kind, { intervalSeconds: snapTimelineSecond(Number(event.target.value), duration) })} /></label>}
@@ -1907,7 +2434,9 @@ export function TimelineCostTracks({
           </div>
         )}
       </section>
+      </div>}
 
+      <div className="cost-track-editing-layout">
       <section className="cost-track-editor">
         <div className="cost-track-editor-toolbar">
           <div className={`cost-track-live-status ${validation.valid ? "valid" : "invalid"}`}>
@@ -1947,41 +2476,15 @@ export function TimelineCostTracks({
             <select value={draftEffectTargetIndex} onChange={(event) => setDraftEffectTargetIndex(Number(event.target.value))} aria-label="EX 技能施加对象">
               {Array.from(playheadRuntime.active).map((index) => <option key={index} value={index}>{builds[index].name || `角色${index + 1}`}</option>)}
             </select>
-            <small>晴（露营）等友方技能和忧、圣娅、丽音等费用/复制技能共用；敌方与区域目标写入事件备注</small>
-          </div>
-        </div>
-        <div className="cost-material-dock">
-          <div className="cost-material-dock-title"><Sparkles size={17} /><strong>学生技能素材</strong><span>{commitMessage}</span></div>
-          <div className="cost-material-list compact">
-            {builds.map((build, index) => {
-              if (!build.name.trim()) return null;
-              const actions = playheadRuntime.availableActions[index] || [];
-              const action = selectedAction(playheadRuntime, index);
-              const problem = placementProblem(index, safePlayhead, action?.key);
-              const actualCost = selectedActionCost(playheadRuntime, index, action);
-              const baseCost = action?.baseCost ?? playheadRuntime.baseNextCosts[index] ?? build.exCost;
-              const discounted = actualCost < baseCost;
-              const sources = playheadRuntime.nextCostSources[index] || [];
-              const debt = playheadRuntime.debtAllowances[index] || 0;
-              const loaned = debt > 0 && playheadRuntime.cost + 0.0005 < actualCost;
-              return (
-                <div className="cost-material-item" key={index} style={studentColorStyle(index)}>
-                  <button
-                    className={`${problem ? "blocked" : "playable"} ${discounted ? "discounted" : ""} ${loaned ? "loaned" : ""}`}
-                    draggable
-                    onDragStart={(event) => event.dataTransfer.setData("application/x-bamt-card", String(index))}
-                    onClick={() => addMaterialAtPlayhead(index)}
-                    title={[problem || `在 ${formatCountdown(duration - safePlayhead)} 释放`, action?.source || "", ...sources].filter(Boolean).join("\n")}
-                  >
-                    <span>{index + 1}</span>
-                    <strong>{runtimeCardName(index)}</strong>
-                    <small><b>{actualCost}C</b>{discounted && <del>{baseCost}C</del>} · {loaned ? `可前借 ${debt}C` : problem || "可释放"}</small>
-                    {(discounted || action?.source) && <em>{[action?.source, ...sources].filter(Boolean).join("；") || "下一次 EX 已减费"}</em>}
-                  </button>
-                  {actions.length > 1 && <select aria-label={`${build.name} EX 形态`} value={action?.key || ""} onChange={(event) => setDraftActionKeys((current) => ({ ...current, [index]: event.target.value }))}>{actions.map((candidate) => <option key={candidate.key} value={candidate.key}>{candidate.label} · {candidate.baseCost}C</option>)}</select>}
-                </div>
-              );
-            })}
+            <div className="cost-effect-target-picker compact" aria-label="多目标前锋选择">
+              {Array.from(playheadRuntime.active).filter((index) => builds[index]?.position === "striker").map((index) => {
+                const selected = draftEffectTargetIndexes.includes(index);
+                return <button type="button" key={index} className={selected ? "selected" : ""} onClick={() => setDraftEffectTargetIndexes((current) => selected
+                  ? current.filter((target) => target !== index)
+                  : current.length < 3 ? [...current, index] : current)}>{builds[index].name || `角色${index + 1}`}</button>;
+              })}
+            </div>
+            <small>单目标使用下拉框；泳装伊吹首次 EX 等多目标技能在此点选前锋。伊吹必须恰好选择两人。</small>
           </div>
         </div>
         <div className="cost-track-playhead-readout" aria-live="polite">
@@ -2035,41 +2538,113 @@ export function TimelineCostTracks({
           </div>
         </div>
 
-        <div className="cost-ns-lanes">
-          <div className="cost-ns-lanes-title"><span>NS 技能轴</span><small>色块只表示效果持续时间，不表示动作时长；事件触发 NS 由玩家按实际条件放置</small></div>
-          {builds.map((build, studentIndex) => build.name.trim() && (
+        {showNsTracks && <div className="cost-ns-lanes">
+          <div className="cost-ns-lanes-title">
+            <div className="cost-ns-heading-copy">
+              <span>NS 技能轴</span>
+              <small>深色为生效动画，浅色为效果覆盖。按住蓝色 NS 标记水平拖动；松手后本次及后续周期一起顺延。</small>
+            </div>
+          </div>
+          {builds.map((build, studentIndex) => build.name.trim() && !isPlaceholderStudentBuild(build) && (
             <div className="cost-ns-lane-row" key={studentIndex}>
               <div className="cost-track-lane-label"><strong>{build.name}</strong><small title={build.skills.ns.triggerLabel}>{build.skills.ns.timingMode === "event" ? "事件触发" : `NS Lv.${build.skills.ns.level}`}</small></div>
               <div className="cost-ns-lane-surface">
                 <div className="cost-track-playhead" style={{ left: `${safePlayhead / duration * 100}%` }} />
-                {nsWindows.filter((window) => window.studentIndex === studentIndex).map((window) => (
-                  <span
-                    className="cost-ns-window"
-                    key={`${studentIndex}-${window.sequence}`}
-                    style={{ left: `${window.start / duration * 100}%`, width: `${Math.max(0.15, (window.end - window.start) / duration * 100)}%` }}
-                    title={`${build.name} NS ${window.sequence}：${formatCountdown(duration - window.start)}，持续 ${formatFrameSecond(window.end - window.start)}s`}
-                  ><b>{window.sequence}</b></span>
-                ))}
+                {build.skills.ns.timingMode === "event" && !nsWindows.some((window) => window.studentIndex === studentIndex) && (
+                  <span className="cost-ns-event-hint" title={build.skills.ns.triggerLabel || "请在时间轴上手动添加 NS 触发点"}>
+                    事件触发 · 请手动定位
+                  </span>
+                )}
+                {nsWindows.filter((window) => window.studentIndex === studentIndex).map((window) => {
+                  const activeDrag = nsTimelineDrag?.studentIndex === studentIndex && nsTimelineDrag.sequence === window.sequence ? nsTimelineDrag : null;
+                  const dragAffectsWindow = nsTimelineDrag?.studentIndex === studentIndex && window.sequence >= nsTimelineDrag.sequence;
+                  const dragDelta = dragAffectsWindow && nsTimelineDrag ? nsTimelineDrag.previewOwnDelay - nsTimelineDrag.baseOwnDelay : 0;
+                  const actionStart = snapTimelineSecond(clamp(window.actionStart + dragDelta, 0, duration), duration);
+                  const actionEnd = snapTimelineSecond(clamp(window.actionEnd + dragDelta, actionStart, duration), duration);
+                  const applicationStart = snapTimelineSecond(clamp(window.applicationStart + dragDelta, 0, duration), duration);
+                  const effectEnd = snapTimelineSecond(clamp(window.effectEnd + dragDelta, applicationStart, duration), duration);
+                  const detail = [
+                    `${build.name} NS ${window.sequence}`,
+                    `计划触发 ${formatCountdown(duration - window.plannedTrigger)}`,
+                    `动作 ${formatCountdown(duration - actionStart)} → ${formatCountdown(duration - actionEnd)}`,
+                    window.cancelled ? window.cancelReason : `首次生效 ${formatCountdown(duration - applicationStart)}；效果覆盖 ${formatFrameSecond(Math.max(0, effectEnd - applicationStart))}s`,
+                    ...window.delayReasons
+                  ].filter(Boolean).join("\n");
+                  return <span className="cost-ns-activation" key={`${studentIndex}-${window.sequence}-${window.plannedTrigger}`}>
+                    <i className="cost-ns-trigger" style={{ left: `${window.plannedTrigger / duration * 100}%` }} title={detail} />
+                    <button type="button"
+                      className={`cost-ns-action ${selectedStudentIndex === studentIndex && nsDelayTargetSequence === window.sequence ? "selected" : ""} ${activeDrag ? "dragging" : ""}`}
+                      style={{ left: `${actionStart / duration * 100}%`, width: `${Math.max(0.15, (actionEnd - actionStart) / duration * 100)}%` }}
+                      title={`选中并水平拖动第 ${window.sequence} 次 NS；本次及后续周期会一起顺延\n${detail}`}
+                      onPointerDown={(event) => beginNsTimelineDrag(event, window)}
+                      onPointerMove={moveNsTimelineDrag}
+                      onPointerUp={finishNsTimelineDrag}
+                      onPointerCancel={finishNsTimelineDrag}
+                    ><span>{window.sequence}</span></button>
+                    {activeDrag && <span className="cost-ns-drag-readout" style={{ left: `${actionStart / duration * 100}%` }}>
+                      {formatCountdown(duration - actionStart)} · +{formatFrameSecond(activeDrag.previewOwnDelay)}s
+                    </span>}
+                    {!window.cancelled && <i className="cost-ns-application" style={{ left: `${applicationStart / duration * 100}%` }} title={`首次生效：${detail}`} />}
+                    {!window.cancelled && effectEnd > applicationStart && <span className="cost-ns-window" style={{ left: `${applicationStart / duration * 100}%`, width: `${Math.max(0.15, (effectEnd - applicationStart) / duration * 100)}%` }} title={detail}><b>{window.sequence}</b></span>}
+                    {window.cancelled && <i className="cost-ns-cancelled" style={{ left: `${clamp((window.interruptSecond ?? window.applicationStart) + dragDelta, 0, duration) / duration * 100}%` }} title={detail}>×</i>}
+                  </span>;
+                })}
+                {(build.skills.ns.nsDelayPoints || []).map((point) => <i className="cost-ns-delay-point" key={point.id} style={{ left: `${point.atSecond / duration * 100}%` }} title={`${formatCountdown(duration - point.atSecond)} 手动延后 ${formatFrameSecond(point.delaySeconds)}s：${point.reason}`} />)}
               </div>
             </div>
           ))}
+        </div>}
+
+        <div className="cost-material-dock timeline-dock">
+          <div className="cost-material-dock-title"><Sparkles size={17} /><strong>学生技能素材</strong><span>{commitMessage}</span></div>
+          <div className="cost-material-list compact">
+            {builds.map((build, index) => {
+              if (!build.name.trim()) return null;
+              const actions = playheadRuntime.availableActions[index] || [];
+              const action = selectedAction(playheadRuntime, index);
+              const problem = placementProblem(index, safePlayhead, action?.key);
+              const actualCost = selectedActionCost(playheadRuntime, index, action);
+              const baseCost = action?.baseCost ?? playheadRuntime.baseNextCosts[index] ?? build.exCost;
+              const discounted = actualCost < baseCost;
+              const sources = playheadRuntime.nextCostSources[index] || [];
+              const debt = playheadRuntime.debtAllowances[index] || 0;
+              const loaned = debt > 0 && playheadRuntime.cost + 0.0005 < actualCost;
+              return (
+                <div className="cost-material-item" key={index} style={studentColorStyle(index)}>
+                  <button
+                    className={`${problem ? "blocked" : "playable"} ${discounted ? "discounted" : ""} ${loaned ? "loaned" : ""}`}
+                    draggable
+                    onDragStart={(event) => event.dataTransfer.setData("application/x-bamt-card", String(index))}
+                    onClick={() => addMaterialAtPlayhead(index)}
+                    title={[problem ? `规划警告：${problem}` : `在 ${formatCountdown(duration - safePlayhead)} 释放`, "灰色素材仍可自由拖入轨道", action?.source || "", ...sources].filter(Boolean).join("\n")}
+                  >
+                    <span>{index + 1}</span>
+                    <strong>{runtimeCardName(index)}</strong>
+                    <small><b>{actualCost}C</b>{discounted && <del>{baseCost}C</del>} · {loaned ? `可前借 ${debt}C` : problem || "可释放"}</small>
+                    {(discounted || action?.source) && <em>{[action?.source, ...sources].filter(Boolean).join("；") || "下一次 EX 已减费"}</em>}
+                  </button>
+                  {actions.length > 1 && <select aria-label={`${build.name} EX 形态`} value={action?.key || ""} onChange={(event) => setDraftActionKeys((current) => ({ ...current, [index]: event.target.value }))}>{actions.map((candidate) => <option key={candidate.key} value={candidate.key}>{candidate.label} · {candidate.baseCost}C</option>)}</select>}
+                </div>
+              );
+            })}
+          </div>
         </div>
 
         <div className="cost-student-lanes">
-          <div className="cost-student-lanes-title"><strong>学生出牌轨</strong><span>每位学生使用独立颜色和同步时间刻度；只能在牌序与 COST 均允许时落下</span></div>
+          <div className="cost-student-lanes-title"><strong>学生出牌轨</strong><span>灰色素材也能自由放置；牌序、COST 与目标错误只作提示，严格成轴时统一校验</span></div>
           {builds.map((build, studentIndex) => build.name.trim() && (
           <div className="cost-track-lane-row student-lane" style={studentColorStyle(studentIndex)} key={studentIndex}>
           <div className="cost-track-lane-label"><i>{studentIndex + 1}</i><strong>{build.name}</strong><small>{build.exCost} COST</small></div>
           <div className="cost-track-lane-surface" onPointerDown={seekFromPointer} onDragOver={(event) => event.preventDefault()} onDrop={(event) => dropMaterial(event, studentIndex)}>
             <div className="cost-track-playhead" style={{ left: `${safePlayhead / duration * 100}%` }} />
-            {timedEntries.filter(({ entry }) => (!entry.kind || entry.kind === "play") && findEntryStudentIndex(phase, entry) === studentIndex).map(({ entry, second }) => {
+            {timedEntries.filter(({ entry }) => (!entry.kind || entry.kind === "play") && findEntrySkillSourceIndex(phase, entry) === studentIndex).map(({ entry, second }) => {
               const runtime = entryRuntimeMap.get(entry.id);
               const costClass = runtime?.loaned ? "loaned" : runtime?.reduced ? "reduced" : "";
               return <button
                 key={entry.id}
                 className={`cost-track-clip ${eventClass(entry)} ${selectedEntryId === entry.id ? "selected" : ""} ${validation.entryIssues.has(entry.id) || runtime && !runtime.legal ? "has-issue" : ""}`}
                 style={{ ...studentColorStyle(studentIndex), left: `${second / duration * 100}%`, width: `${Math.max(64, clampNumber(entry.effectDurationSeconds, TIMELINE_STEP_SECONDS, duration, 1) * pixelsPerSecond)}px` }}
-                onClick={() => { setSelectedEntryId(entry.id); setPlayhead(second); }}
+                onClick={() => focusEntry(entry, second)}
                 onPointerDown={(event) => beginDrag(event, entry)}
                 title={["左右拖动以调整时间", runtime?.problem, ...(runtime?.sources || [])].filter(Boolean).join("\n")}
               >
@@ -2080,7 +2655,7 @@ export function TimelineCostTracks({
                 {(validation.entryIssues.has(entry.id) || runtime && !runtime.legal) && <AlertTriangle className="cost-clip-warning" size={14} />}
               </button>;
             })}
-            {!timedEntries.some(({ entry }) => (!entry.kind || entry.kind === "play") && findEntryStudentIndex(phase, entry) === studentIndex) && <div className="cost-track-drop-hint"><Magnet size={16} />{playheadRuntime.hand.includes(studentIndex) ? `拖入 ${build.name} 技能` : "等待补位"}</div>}
+            {!timedEntries.some(({ entry }) => (!entry.kind || entry.kind === "play") && findEntrySkillSourceIndex(phase, entry) === studentIndex) && <div className="cost-track-drop-hint"><Magnet size={16} />{playheadRuntime.hand.includes(studentIndex) || [...playheadRuntime.copiedCards.values()].includes(studentIndex) ? `拖入 ${build.name} 技能` : "等待补位"}</div>}
           </div>
           </div>
           ))}
@@ -2088,7 +2663,7 @@ export function TimelineCostTracks({
             <div className="cost-track-lane-label"><strong>轴事件</strong><small>转场 / 撤退 / 送人</small></div>
             <div className="cost-track-lane-surface" onPointerDown={seekFromPointer}>
               <div className="cost-track-playhead" style={{ left: `${safePlayhead / duration * 100}%` }} />
-              {timedEntries.filter(({ entry }) => Boolean(entry.kind && entry.kind !== "play")).map(({ entry, second }) => <button key={entry.id} className={`cost-track-clip ${eventClass(entry)}`} style={{ left: `${second / duration * 100}%`, width: "88px" }} onClick={() => { setSelectedEntryId(entry.id); setPlayhead(second); }} onPointerDown={(event) => beginDrag(event, entry)}><GripVertical size={13} /><span>{entryLabel(entry)}</span><small>{formatCountdown(duration - second)}</small></button>)}
+              {timedEntries.filter(({ entry }) => Boolean(entry.kind && entry.kind !== "play")).map(({ entry, second }) => <button key={entry.id} className={`cost-track-clip ${eventClass(entry)}`} style={{ left: `${second / duration * 100}%`, width: "88px" }} onClick={() => focusEntry(entry, second)} onPointerDown={(event) => beginDrag(event, entry)}><GripVertical size={13} /><span>{entryLabel(entry)}</span><small>{formatCountdown(duration - second)}</small></button>)}
             </div>
           </div>
         </div>
@@ -2115,8 +2690,12 @@ export function TimelineCostTracks({
         )}
       </section>
 
-      <section className="cost-track-inspector">
-        <div className="cost-track-calculator">
+      <aside className="cost-track-inspector bottom-inspector">
+        <div className="cost-inspector-tabs" role="tablist" aria-label="时间轴检查器">
+          <button className={inspectorView === "event" ? "active" : ""} onClick={() => setInspectorView("event")}>事件属性</button>
+          <button className={inspectorView === "calculator" ? "active" : ""} onClick={() => setInspectorView("calculator")}>时间 / COST</button>
+        </div>
+        {inspectorView === "calculator" && <div className="cost-track-calculator">
           <div className="cost-track-heading compact"><h3><Calculator size={19} />时间计算器</h3><span>拖动播放头查看任意时间点</span></div>
           <div className="cost-track-calculator-grid">
             <label>经过时间<input type="number" min="0" max={duration} step={1 / 30} value={formatFrameSecond(safePlayhead)} onChange={(event) => setPlayhead(snapTimelineSecond(Number(event.target.value), duration))} /></label>
@@ -2126,9 +2705,9 @@ export function TimelineCostTracks({
             <div><span>当前回费</span><strong>{playheadRuntime.recoveryPerSecond.toFixed(3)} c/s</strong></div>
             <div><span>每 1 COST</span><strong>{playheadRuntime.recoveryPerSecond > 0 ? (1 / playheadRuntime.recoveryPerSecond).toFixed(2) + " 秒" : "∞"}</strong></div>
           </div>
-        </div>
+        </div>}
 
-        <div className="cost-track-event-inspector">
+        {inspectorView === "event" && <div className="cost-track-event-inspector">
           <div className="cost-track-heading compact"><h3>事件属性</h3><span>{selectedEntry ? entryLabel(selectedEntry) : "选择轨道中的事件"}</span></div>
           {selectedEntry ? (
             <div className="cost-track-event-fields">
@@ -2144,9 +2723,10 @@ export function TimelineCostTracks({
               {(!selectedEntry.kind || selectedEntry.kind === "play") && <label>覆盖时长（秒）<input type="number" min={TIMELINE_STEP_SECONDS} max={duration} step={TIMELINE_STEP_SECONDS} value={selectedEntry.effectDurationSeconds ?? 1} onChange={(event) => onEntryChange(selectedEntry.id, { effectDurationSeconds: snapTimelineSecond(Number(event.target.value), duration) || TIMELINE_STEP_SECONDS })} /></label>}
               {(!selectedEntry.kind || selectedEntry.kind === "play") && <label>出牌后<select disabled={Boolean(selectedEntryAction?.forcedPlayMode)} value={selectedEntryPresentation?.effectiveMode || "normal"} onChange={(event) => onEntryChange(selectedEntry.id, { playMode: event.target.value as CostTrackEntry["playMode"] })}><option value="normal">普通沉底</option><option value="lock">锁牌留位</option><option value="copy">复制留位</option></select>{selectedEntryAction?.forcedPlayMode && <small>{selectedEntryAction.source || "该技能形态固定牌池行为"}</small>}</label>}
               {selectedEntrySkillTarget?.scope === "selectedAlly" && <label>EX 技能施加对象<select value={selectedEntry.effectTargetIndex ?? ""} onChange={(event) => onEntryChange(selectedEntry.id, { effectTargetIndex: event.target.value === "" ? undefined : Number(event.target.value) })}><option value="">请选择对象</option>{Array.from(selectedEntryRuntime?.active || []).filter((index) => !selectedEntrySkillTarget.excludesSelf || index !== selectedEntryStudentIndex).map((index) => <option key={index} value={index}>{builds[index].name || `角色${index + 1}`}</option>)}</select></label>}
-              {selectedEntrySkillTarget?.scope === "selectedStrikers" && <fieldset className="cost-effect-target-picker"><legend>EX 技能施加对象（最多 {selectedEntrySkillTarget.count ?? 3} 名）</legend>{Array.from(selectedEntryRuntime?.active || []).filter((index) => builds[index]?.position === "striker" && (!selectedEntrySkillTarget.excludesSelf || index !== selectedEntryStudentIndex)).map((index) => {
+              {selectedEntrySkillTarget?.scope === "selectedStrikers" && selectedEntryAction?.fixedTargetIndexes?.length ? <label>EX 技能施加对象<input readOnly value={selectedEntryAction.fixedTargetIndexes.map((index) => builds[index]?.name || `角色${index + 1}`).join("、")} /><small>首次使用“伊吹的好朋友！”后固定，后续 EX 与 NS 均作用于这两名好友。</small></label> : null}
+              {selectedEntrySkillTarget?.scope === "selectedStrikers" && !selectedEntryAction?.fixedTargetIndexes?.length && <fieldset className="cost-effect-target-picker"><legend>EX 技能施加对象（{selectedEntryAction?.exactTargetCount ? `恰好 ${selectedEntryAction.exactTargetCount}` : `最多 ${selectedEntrySkillTarget.count ?? 3}`} 名）</legend>{Array.from(selectedEntryRuntime?.active || []).filter((index) => builds[index]?.position === "striker" && (!selectedEntrySkillTarget.excludesSelf || index !== selectedEntryStudentIndex)).map((index) => {
                 const selected = (selectedEntry.effectTargetIndexes || []).includes(index);
-                const limit = selectedEntrySkillTarget.count ?? 3;
+                const limit = selectedEntryAction?.exactTargetCount ?? selectedEntrySkillTarget.count ?? 3;
                 return <button type="button" key={index} className={selected ? "selected" : ""} onClick={() => {
                   const current = selectedEntry.effectTargetIndexes || [];
                   const next = selected ? current.filter((target) => target !== index) : current.length < limit ? [...current, index] : current;
@@ -2160,10 +2740,19 @@ export function TimelineCostTracks({
             </div>
           ) : <p className="hint">事件卡片可以直接左右拖动。设置时间后，传统编辑器里的释放条件会同步为战斗倒计时。</p>}
           {selectedEntryIssues.length > 0 && <div className="cost-track-selected-issues">{selectedEntryIssues.map((issue, index) => <span className={issue.severity} key={index}>{issue.message}</span>)}</div>}
-        </div>
-      </section>
+        </div>}
+      </aside>
+      </div>
 
-      <section className="cost-track-event-manager">
+      {showTextPreview && <section className="cost-text-axis-preview">
+        <div className="cost-track-heading compact">
+          <div><h3>文字轴预览</h3><span>随轨道实时更新；待修正事件会保留在草稿中并明确标记</span></div>
+          <button onClick={() => navigator.clipboard.writeText(textPreview)}><Copy size={15} />复制文字轴</button>
+        </div>
+        <pre>{textPreview}</pre>
+      </section>}
+
+      {eventManagerExpanded && <section className="cost-track-event-manager">
         <div className="cost-track-heading compact">
           <h3>时间事件管理</h3>
           <span>{timedEntries.length} 条已定时事件 · 从上到下按战斗时间执行</span>
@@ -2174,6 +2763,8 @@ export function TimelineCostTracks({
           </div>
           {timedEntries.map(({ entry, second }, index) => {
             const studentIndex = findEntryStudentIndex(phase, entry);
+            const skillSourceIndex = findEntrySkillSourceIndex(phase, entry);
+            const skillBuild = builds[skillSourceIndex];
             const runtime = entryRuntimeMap.get(entry.id);
             const targetNames = (entry.effectTargetIndexes?.length ? entry.effectTargetIndexes : Number.isInteger(entry.effectTargetIndex) ? [entry.effectTargetIndex!] : [])
               .map((targetIndex) => builds[targetIndex]?.name || `角色${targetIndex + 1}`)
@@ -2183,16 +2774,16 @@ export function TimelineCostTracks({
             return <div className={`cost-track-event-row ${selectedEntryId === entry.id ? "selected" : ""}`} role="row" key={entry.id}>
               <b>{index + 1}</b>
               <label><input value={formatCountdown(duration - second)} onChange={(event) => { const countdown = parseClock(event.target.value); if (countdown !== null) setEntrySecond(entry, duration - countdown); }} /><small>{formatFrameSecond(second)}s</small></label>
-              <button className="event-name" onClick={() => { setSelectedEntryId(entry.id); setPlayhead(second); }}>{entryLabel(entry)}<small>{entry.kind && entry.kind !== "play" ? "轴事件" : builds[studentIndex]?.exTargeting?.side === "enemy" ? "敌方目标技能" : "学生 EX"}</small></button>
-              <span className={`event-cost ${costClass}`} title={[runtime?.problem, ...(runtime?.sources || [])].filter(Boolean).join("\n")}>{!entry.kind || entry.kind === "play" ? `${runtime?.actualCost ?? entry.costSpent ?? builds[studentIndex]?.exCost ?? 0}C` : "-"}{runtime?.reduced && <small>原 {runtime.baseCost}C</small>}{runtime?.loaned && <small>可前借</small>}</span>
-              <span>{targetNames || entry.target || (builds[studentIndex]?.exTargeting?.scope === "self" ? "自身" : builds[studentIndex]?.exTargeting?.side === "enemy" ? "敌方/点位" : "-")}</span>
+              <button className="event-name" onClick={() => focusEntry(entry, second)}>{entryLabel(entry)}<small>{entry.kind && entry.kind !== "play" ? "轴事件" : skillBuild?.exTargeting?.side === "enemy" ? "敌方目标技能" : "学生 EX"}</small></button>
+              <span className={`event-cost ${costClass}`} title={[runtime?.problem, ...(runtime?.sources || [])].filter(Boolean).join("\n")}>{!entry.kind || entry.kind === "play" ? `${runtime?.actualCost ?? entry.costSpent ?? skillBuild?.exCost ?? 0}C` : "-"}{runtime?.reduced && <small>原 {runtime.baseCost}C</small>}{runtime?.loaned && <small>可前借</small>}</span>
+              <span>{targetNames || entry.target || (skillBuild?.exTargeting?.scope === "self" ? "自身" : skillBuild?.exTargeting?.side === "enemy" ? "敌方/点位" : "-")}</span>
               <select disabled={Boolean(entry.kind && entry.kind !== "play") || Boolean(runtime?.action?.forcedPlayMode)} value={effectiveMode} onChange={(event) => onEntryChange(entry.id, { playMode: event.target.value as CostTrackEntry["playMode"] })}><option value="normal">普通沉底</option><option value="lock">锁牌留位</option><option value="copy">复制留位</option></select>
               <button className="icon-only danger" title="删除事件" onClick={() => onEntryDelete(entry.id)}><Trash2 size={14} /></button>
             </div>;
           })}
           {timedEntries.length === 0 && <p className="hint">还没有已定时事件。把学生技能素材拖到轨道后，会在这里统一按时间管理。</p>}
         </div>
-      </section>
+      </section>}
 
       <section className={`cost-track-validation ${validation.valid ? "valid" : "invalid"}`}>
         <div className="cost-track-validation-head">
@@ -2214,7 +2805,7 @@ export function TimelineCostTracks({
         <section className="cost-track-untimed">
           <div><h3>未定时事件</h3><p>费用、衔接和未填写时间的事件不会擅自参与 COST 计算。</p></div>
           <div className="cost-track-untimed-list">
-            {untimedEntries.map((entry) => <button key={entry.id} onClick={() => { setEntrySecond(entry, safePlayhead); setSelectedEntryId(entry.id); }}>{entryLabel(entry)}<span>放到播放头</span></button>)}
+            {untimedEntries.map((entry) => <button key={entry.id} onClick={() => { setEntrySecond(entry, safePlayhead); focusEntry(entry, safePlayhead); }}>{entryLabel(entry)}<span>放到播放头</span></button>)}
           </div>
         </section>
       )}
