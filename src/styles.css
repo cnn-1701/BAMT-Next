@@ -2704,7 +2704,7 @@ nav { display: grid; gap: 6px; min-height: 0; overflow: auto; scrollbar-width: t
 .cost-effect-pending-notice span { padding: 5px 8px; border-left: 3px solid #1ba5e3; border-radius: 4px; background: #e8f7ff; color: #197da9; font-size: 10px; font-weight: 800; }
 .cost-track-event-manager { display: grid; gap: 12px; padding: 18px 20px; border: 1px solid rgba(70,128,166,.22); border-radius: 7px; background: rgba(248,252,255,.96); }
 .cost-track-event-table { display: grid; gap: 5px; overflow-x: auto; }
-.cost-track-event-row { min-width: 980px; display: grid; grid-template-columns: 48px 150px minmax(180px,1.35fr) 92px minmax(130px,1fr) 132px 42px; align-items: center; gap: 8px; min-height: 52px; padding: 5px 7px; border: 1px solid #d7e6ef; border-radius: 6px; background: #fff; color: #294960; }
+.cost-track-event-row { min-width: 1130px; display: grid; grid-template-columns: 48px 142px minmax(170px,1.25fr) 116px 84px minmax(120px,1fr) 124px 42px; align-items: center; gap: 8px; min-height: 52px; padding: 5px 7px; border: 1px solid #d7e6ef; border-radius: 6px; background: #fff; color: #294960; }
 .cost-track-event-row.head { min-height: 34px; border: 0; background: #edf6fb; color: #668298; font-size: 11px; font-weight: 900; }
 .cost-track-event-row.selected { border-color: #20a8e5; background: #f0faff; box-shadow: inset 3px 0 #20a8e5; }
 .cost-track-event-row > b { width: 25px; height: 25px; display: grid; place-items: center; border-radius: 50%; background: #e5f4fb; color: #128fc8; font-size: 11px; }
@@ -2718,6 +2718,13 @@ nav { display: grid; gap: 6px; min-height: 0; overflow: auto; scrollbar-width: t
 .cost-track-event-row .event-cost.reduced { color: #087faf; }
 .cost-track-event-row .event-cost.loaned { color: #7550c4; }
 .cost-track-event-row .event-cost.invalid { color: #d84c63; }
+.cost-track-event-row .event-text-trigger { padding: 4px 6px; border: 1px solid #d7e6ef; border-radius: 5px; background: #f8fbfd; }
+.cost-track-event-row .event-text-trigger.cost { border-color: #93d6ee; background: #eaf8fd; }
+.cost-track-event-row .event-text-trigger.chain { border-color: #a9d9bf; background: #edf9f2; }
+.cost-track-event-row .event-text-trigger small { font-weight: 900; color: #187fae; }
+.cost-track-event-row .event-text-trigger.chain small { color: #31875a; }
+.cost-material-dock.locked { opacity: .58; }
+.cost-track-lane-surface.locked .cost-track-clip { cursor: default; }
 .cost-track-event-fields input.reduced { border-color: #41b4df; background: #ebf9ff; color: #087faf; }
 .cost-track-event-fields input.loaned { border-color: #9a7de1; background: #f3efff; color: #6845b4; }
 .cost-runtime-sources { color: #1685b1 !important; line-height: 1.45; }

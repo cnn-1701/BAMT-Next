@@ -11,7 +11,8 @@ import {
   normalizeStudentBuilds,
   validateCostTrackPhase,
   formatCountdown,
-  resolveEntrySecond
+  resolveEntrySecond,
+  inspectCostTrackEntryAvailableCost
 } from "./TimelineCostTracks";
 import type { MacroApi } from "./types";
 
@@ -59,6 +60,7 @@ interface PhaseState {
   sendTargetIndex: number;
   costTrackSettings: CostTrackSettings;
   studentBuilds: TimelineStudentBuild[];
+  timelineLocked: boolean;
 }
 
 const triggerLabels: Record<TriggerType, string> = { time: "时间", cost: "费用", chain: "衔接" };
@@ -163,7 +165,8 @@ function createPhase(title: string, students = singleStudent): PhaseState {
     copyTargetIndex: 0,
     sendTargetIndex: 0,
     costTrackSettings: { ...defaultCostTrackSettings },
-    studentBuilds
+    studentBuilds,
+    timelineLocked: false
   };
 }
 
@@ -199,7 +202,8 @@ function normalizePhase(raw: Partial<PhaseState>, index: number): PhaseState {
     copyTargetIndex: Number.isInteger(raw.copyTargetIndex) ? raw.copyTargetIndex! : 0,
     sendTargetIndex: Number.isInteger(raw.sendTargetIndex) ? raw.sendTargetIndex! : 0,
     costTrackSettings: normalizeCostTrackSettings(raw.costTrackSettings),
-    studentBuilds: normalizeStudentBuilds(raw.studentBuilds, students)
+    studentBuilds: normalizeStudentBuilds(raw.studentBuilds, students),
+    timelineLocked: Boolean(raw.timelineLocked)
   };
 }
 
@@ -427,13 +431,19 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
       })
       .map((entry) => {
         const second = resolveEntrySecond(entry, duration);
+        const availableCost = inspectCostTrackEntryAvailableCost(phase, entry.id);
         const targetIndexes = entry.effectTargetIndexes?.length
           ? entry.effectTargetIndexes
           : Number.isInteger(entry.effectTargetIndex) ? [entry.effectTargetIndex!] : [];
         return {
           ...entry,
-          triggerType: second === null ? entry.triggerType : "time" as const,
-          triggerValue: second === null ? entry.triggerValue : formatCountdown(duration - second),
+          triggerValue: second === null
+            ? entry.triggerValue
+            : entry.triggerType === "cost"
+              ? `${(availableCost ?? 0).toFixed(1)}费`
+              : entry.triggerType === "chain"
+                ? ""
+                : formatCountdown(duration - second),
           target: entry.target.trim() || targetIndexes.map((index) => cardFromIndex(phase, index)).join("、")
         };
       });
@@ -966,6 +976,7 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
           onDeckOrderChange={changeClipDeckOrder}
           onMarkerCreate={createTrackMarker}
           onEntryDelete={deleteTrackEntry}
+          onTimelineLockChange={(timelineLocked) => patchClipPhase(activeClipPhaseIndex, { timelineLocked })}
         />
         </div>
       ) : <div className="timeline-workbench phase-workbench">

@@ -166,6 +166,8 @@ export type CostTrackPhase = {
   studentBuilds?: TimelineStudentBuild[];
   selectedCards?: number[];
   deckOrder?: number[];
+  /** Freeze clip placement while the text-axis presentation is being arranged. */
+  timelineLocked?: boolean;
 };
 
 export const defaultCostTrackSettings: CostTrackSettings = {
@@ -1453,6 +1455,15 @@ export function inspectCostTrackRuntime(phase: CostTrackPhase, targetSecond: num
   };
 }
 
+export function inspectCostTrackEntryAvailableCost(phase: CostTrackPhase, entryId: string) {
+  const entry = phase.entries.find((candidate) => candidate.id === entryId);
+  if (!entry) return null;
+  const settings = normalizeCostTrackSettings(phase.costTrackSettings);
+  const second = resolveEntrySecond(entry, settings.durationSeconds);
+  if (second === null) return null;
+  return trackStateAt(phase, settings, second, entry.id).cost;
+}
+
 export function inspectCostTrackEntryRuntime(phase: CostTrackPhase, entryId: string) {
   const entry = phase.entries.find((candidate) => candidate.id === entryId);
   if (!entry) return null;
@@ -1776,7 +1787,8 @@ export function TimelineCostTracks({
   onRosterSizeChange,
   onDeckOrderChange,
   onMarkerCreate,
-  onEntryDelete
+  onEntryDelete,
+  onTimelineLockChange
 }: {
   phase: CostTrackPhase;
   textPreview: string;
@@ -1789,6 +1801,7 @@ export function TimelineCostTracks({
   onDeckOrderChange: (selectedCards: number[], deckOrder: number[]) => void;
   onMarkerCreate: (kind: "transition" | "retreat" | "death", timelineSecond: number, cardIndex?: number) => void;
   onEntryDelete: (id: string) => void;
+  onTimelineLockChange: (locked: boolean) => void;
 }) {
   const settings = normalizeCostTrackSettings(phase.costTrackSettings);
   const builds = normalizeStudentBuilds(phase.studentBuilds, phase.students);
@@ -1810,6 +1823,7 @@ export function TimelineCostTracks({
   const [showTextPreview, setShowTextPreview] = useState(true);
   const [inspectorView, setInspectorView] = useState<"event" | "calculator">("event");
   const [eventManagerExpanded, setEventManagerExpanded] = useState(false);
+  const timelineLocked = Boolean(phase.timelineLocked);
   const [nsDelayTargetSequence, setNsDelayTargetSequence] = useState<number | "auto">("auto");
   const [nsTimelineDrag, setNsTimelineDrag] = useState<NsTimelineDrag | null>(null);
   const nsTimelineDragRef = useRef<NsTimelineDrag | null>(null);
@@ -2025,6 +2039,10 @@ export function TimelineCostTracks({
   }
 
   function setEntrySecond(entry: CostTrackEntry, second: number) {
+    if (timelineLocked) {
+      setCommitMessage("剪辑轴已锁定；先解锁轨道，才能修改事件位置");
+      return;
+    }
     const next = snapTimelineSecond(second, duration);
     let spent: number | undefined;
     if (!entry.kind || entry.kind === "play") {
@@ -2049,8 +2067,7 @@ export function TimelineCostTracks({
     }
     onEntryChange(entry.id, {
       timelineSecond: next,
-      triggerType: "time",
-      triggerValue: formatCountdown(duration - next),
+      triggerValue: entry.triggerType === "time" ? formatCountdown(duration - next) : entry.triggerValue,
       ...((!entry.kind || entry.kind === "play") ? { costSpent: spent } : {})
     });
   }
@@ -2098,6 +2115,14 @@ export function TimelineCostTracks({
   }
 
   function beginDrag(event: React.PointerEvent<HTMLButtonElement>, entry: CostTrackEntry) {
+    if (timelineLocked) {
+      event.preventDefault();
+      event.stopPropagation();
+      const second = resolveEntrySecond(entry, duration);
+      if (second !== null) focusEntry(entry, second);
+      setCommitMessage("剪辑轴已锁定；事件栏仍可调整文字轴表达");
+      return;
+    }
     event.preventDefault();
     event.stopPropagation();
     const second = resolveEntrySecond(entry, duration);
@@ -2177,6 +2202,10 @@ export function TimelineCostTracks({
 
   function dropMaterial(event: React.DragEvent<HTMLDivElement>, laneStudentIndex: number) {
     event.preventDefault();
+    if (timelineLocked) {
+      setCommitMessage("剪辑轴已锁定；解锁后才能继续添加技能素材");
+      return;
+    }
     const cardIndex = Number(event.dataTransfer.getData("application/x-bamt-card"));
     const rect = event.currentTarget.getBoundingClientRect();
     const second = snapTimelineSecond((event.clientX - rect.left) / rect.width * duration, duration);
@@ -2190,6 +2219,10 @@ export function TimelineCostTracks({
   }
 
   function addMaterialAtPlayhead(cardIndex: number) {
+    if (timelineLocked) {
+      setCommitMessage("剪辑轴已锁定；解锁后才能继续添加技能素材");
+      return;
+    }
     createMaterial(cardIndex, safePlayhead);
   }
 
@@ -2199,7 +2232,9 @@ export function TimelineCostTracks({
       return;
     }
     onSortEntries();
-    setCommitMessage("严格校验通过，事件已按时间顺序整理成轴");
+    onTimelineLockChange(true);
+    setEventManagerExpanded(true);
+    setCommitMessage("严格校验通过，剪辑轴已锁定；请在全部事件中编排文字轴表达");
   }
 
   const rulerMarks = Array.from({ length: 9 }, (_, index) => duration * index / 8);
@@ -2252,6 +2287,7 @@ export function TimelineCostTracks({
           <button className={showNsTracks ? "active" : ""} onClick={() => setShowNsTracks((current) => !current)}><Clock3 size={16} />NS 参考轨</button>
           <button className={showTextPreview ? "active" : ""} onClick={() => setShowTextPreview((current) => !current)}><Copy size={16} />文字轴</button>
           <button className={eventManagerExpanded ? "active" : ""} onClick={() => setEventManagerExpanded((current) => !current)}><GripVertical size={16} />全部事件</button>
+          <button className={timelineLocked ? "active" : ""} onClick={() => { onTimelineLockChange(!timelineLocked); setCommitMessage(timelineLocked ? "剪辑轴已解锁，可以继续调整磁贴" : "剪辑轴已锁定；事件栏可继续编排文字轴"); }}><LockKeyhole size={16} />{timelineLocked ? "解锁轨道" : "锁定轨道"}</button>
         </div>
       </section>
 
@@ -2464,12 +2500,12 @@ export function TimelineCostTracks({
           </div>
           <div className="clip-axis-event-control">
             <span>在播放头添加</span>
-            <button onClick={() => onMarkerCreate("transition", safePlayhead)}>转场</button>
-            <button onClick={() => onMarkerCreate("retreat", safePlayhead)}>撤退</button>
+            <button disabled={timelineLocked} onClick={() => onMarkerCreate("transition", safePlayhead)}>转场</button>
+            <button disabled={timelineLocked} onClick={() => onMarkerCreate("retreat", safePlayhead)}>撤退</button>
             <select value={deathTargetIndex} onChange={(event) => setDeathTargetIndex(Number(event.target.value))} aria-label="送人目标">
               {Array.from(playheadRuntime.active).map((index) => <option key={index} value={index}>{runtimeCardName(index)}</option>)}
             </select>
-            <button className="danger" disabled={!playheadRuntime.active.has(deathTargetIndex)} onClick={() => onMarkerCreate("death", safePlayhead, deathTargetIndex)}><Skull size={15} />送人</button>
+            <button className="danger" disabled={timelineLocked || !playheadRuntime.active.has(deathTargetIndex)} onClick={() => onMarkerCreate("death", safePlayhead, deathTargetIndex)}><Skull size={15} />送人</button>
           </div>
           <div className="clip-axis-event-control">
             <span>技能施加对象</span>
@@ -2595,7 +2631,7 @@ export function TimelineCostTracks({
           ))}
         </div>}
 
-        <div className="cost-material-dock timeline-dock">
+        <div className={`cost-material-dock timeline-dock ${timelineLocked ? "locked" : ""}`}>
           <div className="cost-material-dock-title"><Sparkles size={17} /><strong>学生技能素材</strong><span>{commitMessage}</span></div>
           <div className="cost-material-list compact">
             {builds.map((build, index) => {
@@ -2613,7 +2649,7 @@ export function TimelineCostTracks({
                 <div className="cost-material-item" key={index} style={studentColorStyle(index)}>
                   <button
                     className={`${problem ? "blocked" : "playable"} ${discounted ? "discounted" : ""} ${loaned ? "loaned" : ""}`}
-                    draggable
+                    draggable={!timelineLocked}
                     onDragStart={(event) => event.dataTransfer.setData("application/x-bamt-card", String(index))}
                     onClick={() => addMaterialAtPlayhead(index)}
                     title={[problem ? `规划警告：${problem}` : `在 ${formatCountdown(duration - safePlayhead)} 释放`, "灰色素材仍可自由拖入轨道", action?.source || "", ...sources].filter(Boolean).join("\n")}
@@ -2635,7 +2671,7 @@ export function TimelineCostTracks({
           {builds.map((build, studentIndex) => build.name.trim() && (
           <div className="cost-track-lane-row student-lane" style={studentColorStyle(studentIndex)} key={studentIndex}>
           <div className="cost-track-lane-label"><i>{studentIndex + 1}</i><strong>{build.name}</strong><small>{build.exCost} COST</small></div>
-          <div className="cost-track-lane-surface" onPointerDown={seekFromPointer} onDragOver={(event) => event.preventDefault()} onDrop={(event) => dropMaterial(event, studentIndex)}>
+          <div className={`cost-track-lane-surface ${timelineLocked ? "locked" : ""}`} onPointerDown={seekFromPointer} onDragOver={(event) => event.preventDefault()} onDrop={(event) => dropMaterial(event, studentIndex)}>
             <div className="cost-track-playhead" style={{ left: `${safePlayhead / duration * 100}%` }} />
             {timedEntries.filter(({ entry }) => (!entry.kind || entry.kind === "play") && findEntrySkillSourceIndex(phase, entry) === studentIndex).map(({ entry, second }) => {
               const runtime = entryRuntimeMap.get(entry.id);
@@ -2711,8 +2747,8 @@ export function TimelineCostTracks({
           <div className="cost-track-heading compact"><h3>事件属性</h3><span>{selectedEntry ? entryLabel(selectedEntry) : "选择轨道中的事件"}</span></div>
           {selectedEntry ? (
             <div className="cost-track-event-fields">
-              <label>倒计时<input value={formatCountdown(duration - (resolveEntrySecond(selectedEntry, duration) ?? safePlayhead))} onChange={(event) => { const countdown = parseClock(event.target.value); if (countdown !== null) setEntrySecond(selectedEntry, duration - countdown); }} /></label>
-              <label>经过秒数<input type="number" min="0" max={duration} step={1 / 30} value={formatFrameSecond(resolveEntrySecond(selectedEntry, duration) ?? safePlayhead)} onChange={(event) => setEntrySecond(selectedEntry, Number(event.target.value))} /></label>
+              <label>倒计时<input disabled={timelineLocked} value={formatCountdown(duration - (resolveEntrySecond(selectedEntry, duration) ?? safePlayhead))} onChange={(event) => { const countdown = parseClock(event.target.value); if (countdown !== null) setEntrySecond(selectedEntry, duration - countdown); }} /></label>
+              <label>经过秒数<input disabled={timelineLocked} type="number" min="0" max={duration} step={1 / 30} value={formatFrameSecond(resolveEntrySecond(selectedEntry, duration) ?? safePlayhead)} onChange={(event) => setEntrySecond(selectedEntry, Number(event.target.value))} /></label>
               {(!selectedEntry.kind || selectedEntry.kind === "play") && (selectedEntryRuntime?.availableActions[selectedEntryStudentIndex]?.length || 0) > 1 && <label>EX 技能形态<select value={selectedEntryAction?.key || ""} onChange={(event) => {
                 const action = selectedEntryRuntime?.availableActions[selectedEntryStudentIndex]?.find((candidate) => candidate.key === event.target.value);
                 if (!action) return;
@@ -2736,7 +2772,7 @@ export function TimelineCostTracks({
               {selectedEntryBuild?.exTargeting?.side === "enemy" && <label>敌方 / 点位目标<input value={selectedEntry.target || ""} placeholder="BOSS、目标名称或点位备注" onChange={(event) => onEntryChange(selectedEntry.id, { target: event.target.value })} /></label>}
               {selectedEntryConditionalGrant && <label>费用条件层数<input type="number" min="0" step="1" value={selectedEntry.costConditionCount ?? 0} onChange={(event) => onEntryChange(selectedEntry.id, { costConditionCount: Math.max(0, Math.round(Number(event.target.value) || 0)) })} /></label>}
               {selectedEntryExtraCost && <label>额外消耗 COST<input type="number" min="0" max={costEffectValue(selectedEntryExtraCost, selectedEntryBuild?.exLevel ?? 1)} step="1" value={selectedEntry.extraCostSpent ?? 0} onChange={(event) => onEntryChange(selectedEntry.id, { extraCostSpent: clampNumber(event.target.value, 0, costEffectValue(selectedEntryExtraCost, selectedEntryBuild?.exLevel ?? 1), 0) })} /></label>}
-              <button className="cost-entry-delete" onClick={() => { onEntryDelete(selectedEntry.id); setSelectedEntryId(null); }}><Trash2 size={15} />删除事件</button>
+              <button className="cost-entry-delete" disabled={timelineLocked} onClick={() => { onEntryDelete(selectedEntry.id); setSelectedEntryId(null); }}><Trash2 size={15} />删除事件</button>
             </div>
           ) : <p className="hint">事件卡片可以直接左右拖动。设置时间后，传统编辑器里的释放条件会同步为战斗倒计时。</p>}
           {selectedEntryIssues.length > 0 && <div className="cost-track-selected-issues">{selectedEntryIssues.map((issue, index) => <span className={issue.severity} key={index}>{issue.message}</span>)}</div>}
@@ -2759,7 +2795,7 @@ export function TimelineCostTracks({
         </div>
         <div className="cost-track-event-table" role="table" aria-label="时间轴全部事件">
           <div className="cost-track-event-row head" role="row">
-            <span>顺序</span><span>倒计时 / 经过</span><span>事件</span><span>实际费用</span><span>技能对象</span><span>牌池行为</span><span>操作</span>
+            <span>顺序</span><span>轨道时刻</span><span>事件</span><span>文字轴触发</span><span>实际费用</span><span>技能对象</span><span>牌池行为</span><span>操作</span>
           </div>
           {timedEntries.map(({ entry, second }, index) => {
             const studentIndex = findEntryStudentIndex(phase, entry);
@@ -2771,14 +2807,25 @@ export function TimelineCostTracks({
               .join("、");
             const effectiveMode = runtime?.effectiveMode || entry.playMode || "normal";
             const costClass = runtime?.loaned ? "loaned" : runtime?.reduced ? "reduced" : runtime && !runtime.legal ? "invalid" : "";
+            const textTriggerValue = entry.triggerType === "cost"
+              ? `${(inspectCostTrackEntryAvailableCost(phase, entry.id) ?? 0).toFixed(1)}费`
+              : entry.triggerType === "chain" ? "+ 上一事件" : formatCountdown(duration - second);
             return <div className={`cost-track-event-row ${selectedEntryId === entry.id ? "selected" : ""}`} role="row" key={entry.id}>
               <b>{index + 1}</b>
-              <label><input value={formatCountdown(duration - second)} onChange={(event) => { const countdown = parseClock(event.target.value); if (countdown !== null) setEntrySecond(entry, duration - countdown); }} /><small>{formatFrameSecond(second)}s</small></label>
+              <label><input disabled={timelineLocked} value={formatCountdown(duration - second)} onChange={(event) => { const countdown = parseClock(event.target.value); if (countdown !== null) setEntrySecond(entry, duration - countdown); }} /><small>{formatFrameSecond(second)}s</small></label>
               <button className="event-name" onClick={() => focusEntry(entry, second)}>{entryLabel(entry)}<small>{entry.kind && entry.kind !== "play" ? "轴事件" : skillBuild?.exTargeting?.side === "enemy" ? "敌方目标技能" : "学生 EX"}</small></button>
+              <label className={`event-text-trigger ${entry.triggerType}`}>
+                <select value={entry.triggerType} onChange={(event) => onEntryChange(entry.id, { triggerType: event.target.value as CostTrackEntry["triggerType"], triggerValue: "" })}>
+                  <option value="time">时间</option>
+                  <option value="cost">费用</option>
+                  <option value="chain">衔接</option>
+                </select>
+                <small>{textTriggerValue}</small>
+              </label>
               <span className={`event-cost ${costClass}`} title={[runtime?.problem, ...(runtime?.sources || [])].filter(Boolean).join("\n")}>{!entry.kind || entry.kind === "play" ? `${runtime?.actualCost ?? entry.costSpent ?? skillBuild?.exCost ?? 0}C` : "-"}{runtime?.reduced && <small>原 {runtime.baseCost}C</small>}{runtime?.loaned && <small>可前借</small>}</span>
               <span>{targetNames || entry.target || (skillBuild?.exTargeting?.scope === "self" ? "自身" : skillBuild?.exTargeting?.side === "enemy" ? "敌方/点位" : "-")}</span>
               <select disabled={Boolean(entry.kind && entry.kind !== "play") || Boolean(runtime?.action?.forcedPlayMode)} value={effectiveMode} onChange={(event) => onEntryChange(entry.id, { playMode: event.target.value as CostTrackEntry["playMode"] })}><option value="normal">普通沉底</option><option value="lock">锁牌留位</option><option value="copy">复制留位</option></select>
-              <button className="icon-only danger" title="删除事件" onClick={() => onEntryDelete(entry.id)}><Trash2 size={14} /></button>
+              <button className="icon-only danger" disabled={timelineLocked} title={timelineLocked ? "解锁轨道后才能删除" : "删除事件"} onClick={() => onEntryDelete(entry.id)}><Trash2 size={14} /></button>
             </div>;
           })}
           {timedEntries.length === 0 && <p className="hint">还没有已定时事件。把学生技能素材拖到轨道后，会在这里统一按时间管理。</p>}
@@ -2791,7 +2838,7 @@ export function TimelineCostTracks({
             {validation.valid ? <CheckCircle2 size={22} /> : <AlertTriangle size={22} />}
             <span><strong>{validation.valid ? "逻辑校验通过" : "仍可自由编辑"}</strong><small>{commitMessage}</small></span>
           </div>
-          <button className="primary" onClick={commitTimeline}><MousePointer2 size={17} />严格校验并成轴</button>
+          <button className="primary" onClick={commitTimeline}><MousePointer2 size={17} />严格校验并锁定</button>
         </div>
         {validation.issues.length > 0 ? (
           <div className="cost-track-issue-list">
