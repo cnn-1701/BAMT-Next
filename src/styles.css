@@ -3121,3 +3121,24 @@ nav { display: grid; gap: 6px; min-height: 0; overflow: auto; scrollbar-width: t
   .cost-track-editing-layout .cost-track-calculator-grid,
   .cost-track-editing-layout .cost-track-event-fields { grid-template-columns: 1fr; }
 }
+
+/* Timeline alignment contract: every mode shares one horizontal baseline. */
+.phase-editor > .phase-shell,
+.phase-editor > .phase-workbench,
+.phase-editor > .clip-editor-shell {
+  width: 100%;
+  max-width: none;
+  margin-inline: 0;
+}
+
+.phase-editor .timeline-write-panel,
+.phase-editor .cost-track-workspace {
+  width: 100%;
+  max-width: none;
+  justify-self: stretch;
+}
+
+.phase-editor .timeline-view-switch {
+  width: 100%;
+  max-width: none;
+}

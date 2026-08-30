@@ -1,6 +1,6 @@
 {
   "name": "bamt-next",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "private": true,
   "description": "Blue Archive Macro Tool rebuilt with Electron, React, TypeScript, and a native Windows backend.",
   "main": "dist-electron/electron/main.js",

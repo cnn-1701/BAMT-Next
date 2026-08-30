@@ -1,24 +1,21 @@
-# BAMT Next ignore rules
+# Dependencies and generated build output
 node_modules/
+rust-*/target/
 dist/
 dist-electron/
 release/
 release-*/
-.python/
+
+# Local editor and runtime state
+.env
+.env.*
+Thumbs.db
 *.log
 *.tmp
 .DS_Store
 blue_archive_config.json
 
-# Local editor / runtime state
-.env
-.env.*
-Thumbs.db
-
-# Local packaged runtime; release builds include it, source repo should not.
-tools/python/
-
-# Local generated data and build output.
+# Local generated user data; never commit personal presets or logs
 data/config/
 data/presets/
 data/imports/
@@ -26,31 +23,4 @@ data/exports/
 data/timelines/
 data/ahk/
 data/logs/
-
-# Historical root ignore rules
-node_modules/
-dist/
-dist-electron/
-release/
-release-*/
-*.log
-*.tmp
-*.pyc
-__pycache__/
-.DS_Store
-blue_archive_config.json
-
-# Heavy binary release artifacts kept locally.
-releases/archives/
-releases/media/
-legacy/tkinter-package/**/*.exe
-legacy/tkinter-package/**/*.dll
-legacy/tkinter-package/**/*.pak
-legacy/tkinter-package/**/*.bin
-legacy/tkinter-package/**/*.dat
-legacy/tkinter-package/**/*.asar
-
-
-# Rust build output.
-rust-*/target/
 

@@ -117,10 +117,25 @@ function resizePhaseRoster(phase: PhaseState, requestedSize: number): PhaseState
   };
 }
 
-function makeTrainingTemplate(phase: Pick<PhaseState, "students">) {
-  const names = activeIndexes(phase).map((index) => phase.students[index].trim());
-  const rows = names.map((name) => name + "\t 3x   5MMM   101010   ❤20").join("\n");
+function trainingLevel(level: number, maximum: number) {
+  return level >= maximum ? "M" : String(level);
+}
+
+function makeTrainingTemplate(phase: Pick<PhaseState, "students"> & Partial<Pick<PhaseState, "studentBuilds">>) {
+  const builds = normalizeStudentBuilds(phase.studentBuilds, phase.students);
+  const rows = activeIndexes(phase).map((index) => {
+    const build = builds[index];
+    const weapon = build.weaponStar > 0 ? ` S${build.weaponStar}` : "";
+    const skills = `${build.exLevel}${trainingLevel(build.skills.ns.level, 10)}${trainingLevel(build.skills.ps.level, 10)}${trainingLevel(build.skills.ss.level, 10)}`;
+    return `${build.name.trim()}\t ${build.star}${weapon}   ${skills}   101010   ❤20`;
+  }).join("\n");
   return ["参考练度：", rows].filter(Boolean).join("\n");
+}
+
+function syncTrainingTemplate(phase: Pick<PhaseState, "students" | "studentBuilds" | "training">) {
+  const customRows = stripSectionHeading(phase.training, "参考练度：")
+    .filter((line) => !line.includes("❤20"));
+  return [makeTrainingTemplate(phase), ...customRows].filter(Boolean).join("\n");
 }
 
 function createPhase(title: string, students = singleStudent): PhaseState {
@@ -128,12 +143,13 @@ function createPhase(title: string, students = singleStudent): PhaseState {
   const lastActiveIndex = supplied.reduce((last, name, index) => name.trim() ? index : last, -1);
   const rosterSize = Math.max(1, lastActiveIndex + 1);
   const phaseBase = { students: supplied.map((name, index) => index < rosterSize ? name.trim() || `角色${index + 1}` : "") };
+  const studentBuilds = normalizeStudentBuilds(undefined, phaseBase.students);
   return {
     id: uid("phase"),
     title,
     students: phaseBase.students,
     rosterSize,
-    training: makeTrainingTemplate(phaseBase),
+    training: makeTrainingTemplate({ ...phaseBase, studentBuilds }),
     refs: "视频参考：",
     selectedCards: [],
     deckOrder: [],
@@ -147,7 +163,7 @@ function createPhase(title: string, students = singleStudent): PhaseState {
     copyTargetIndex: 0,
     sendTargetIndex: 0,
     costTrackSettings: { ...defaultCostTrackSettings },
-    studentBuilds: normalizeStudentBuilds(undefined, phaseBase.students)
+    studentBuilds
   };
 }
 
@@ -326,7 +342,7 @@ function stripSectionHeading(text: string, heading: string) {
 function formatTrainingSummary(phases: PhaseState[]) {
   const blocks = phases
     .map((phase) => {
-      const rows = stripSectionHeading(phase.training, "参考练度：");
+      const rows = stripSectionHeading(syncTrainingTemplate(phase), "参考练度：");
       return rows.length > 0 ? [phase.title + "：", ...rows].join("\n") : "";
     })
     .filter(Boolean);
@@ -542,7 +558,9 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
     updateActivePhase((phase) => {
       const students = [...phase.students];
       students[studentIndex] = name;
-      return { ...phase, students };
+      const studentBuilds = normalizeStudentBuilds(phase.studentBuilds, students);
+      const nextPhase = { ...phase, students, studentBuilds };
+      return { ...nextPhase, training: syncTrainingTemplate(nextPhase) };
     });
   }
 
@@ -939,7 +957,11 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
           onEntryChange={patchTrackEntry}
           onEntryCreate={createTrackEntry}
           onSortEntries={sortTrackEntries}
-          onStudentBuildsChange={(studentBuilds) => patchClipPhase(activeClipPhaseIndex, { studentBuilds, students: studentBuilds.map((build) => build.name) })}
+          onStudentBuildsChange={(studentBuilds) => {
+            const students = studentBuilds.map((build) => build.name);
+            const nextPhase = { ...activeClipPhase, studentBuilds, students };
+            patchClipPhase(activeClipPhaseIndex, { studentBuilds, students, training: syncTrainingTemplate(nextPhase) });
+          }}
           onRosterSizeChange={changeClipRosterSize}
           onDeckOrderChange={changeClipDeckOrder}
           onMarkerCreate={createTrackMarker}
