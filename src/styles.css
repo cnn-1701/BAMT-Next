@@ -3197,3 +3197,87 @@ nav { display: grid; gap: 6px; min-height: 0; overflow: auto; scrollbar-width: t
   width: 100%;
   max-width: none;
 }
+
+/* Standalone raid score calculator */
+.raid-calculator-page { width: min(1240px, 100%); margin: 0 auto; display: grid; gap: 14px; color: #18384f; }
+.raid-calculator-header { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 18px 20px; border: 1px solid rgba(82,151,194,.27); border-radius: 8px; background: rgba(249,253,255,.88); box-shadow: 0 16px 38px rgba(30,81,114,.1); backdrop-filter: blur(14px); }
+.raid-calculator-title { min-width: 0; display: flex; align-items: center; gap: 14px; }
+.raid-calculator-icon { width: 48px; height: 48px; flex: 0 0 auto; display: grid; place-items: center; border-radius: 8px; background: #168fca; color: #fff; box-shadow: 0 8px 20px rgba(22,143,202,.22); }
+.raid-calculator-title small { color: #1183bd; font-size: 10px; font-weight: 900; letter-spacing: 0; }
+.raid-calculator-title h1 { margin: 2px 0 3px; font-size: 25px; line-height: 1.15; letter-spacing: 0; }
+.raid-calculator-title p { margin: 0; color: #678398; font-size: 12px; font-weight: 650; }
+.raid-calculator-reset { min-height: 36px; display: inline-flex; align-items: center; gap: 6px; padding: 0 11px; border: 1px solid rgba(86,145,183,.28); border-radius: 6px; background: #fff; color: #35566d; font-weight: 850; white-space: nowrap; }
+.raid-calculator-mode { width: fit-content; display: grid; grid-template-columns: repeat(2, minmax(126px, 1fr)); gap: 3px; padding: 3px; border: 1px solid rgba(74,143,184,.24); border-radius: 7px; background: rgba(237,248,253,.92); }
+.raid-calculator-mode button, .raid-calculator-segments button { min-height: 34px; padding: 0 13px; border-radius: 5px; background: transparent; color: #607c91; font-weight: 900; }
+.raid-calculator-mode button.active, .raid-calculator-segments button.active { background: #fff; color: #087dbb; box-shadow: 0 2px 8px rgba(35,99,135,.12); }
+.raid-calculator-workspace { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 14px; align-items: start; }
+.raid-calculator-inputs { min-width: 0; display: grid; gap: 12px; }
+.raid-calculator-settings, .raid-calculator-phases, .raid-calculator-reverse, .raid-calculator-result { padding: 17px; border: 1px solid rgba(82,151,194,.25); border-radius: 8px; background: rgba(250,253,255,.9); box-shadow: 0 10px 28px rgba(35,78,106,.08); backdrop-filter: blur(12px); }
+.raid-calculator-section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 13px; }
+.raid-calculator-section-heading > div:first-child { min-width: 0; display: grid; gap: 2px; }
+.raid-calculator-section-heading strong { font-size: 15px; }
+.raid-calculator-section-heading span { color: #758ea1; font-size: 11px; font-weight: 700; }
+.raid-calculator-field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.raid-calculator-field-grid select { min-height: 40px; }
+.raid-calculator-segments { display: grid; grid-template-columns: repeat(2, auto); gap: 2px; padding: 2px; border-radius: 6px; background: #eaf5fa; white-space: nowrap; }
+.raid-calculator-segments button { min-height: 30px; padding: 0 10px; font-size: 11px; }
+.raid-calculator-phase-list { display: grid; gap: 7px; }
+.raid-calculator-phase-row { min-width: 0; display: grid; grid-template-columns: 38px 46px minmax(150px, 1fr) minmax(112px, .6fr) 34px; align-items: center; gap: 8px; padding: 8px; border: 1px solid rgba(83,146,186,.22); border-left: 3px solid #1aa0d9; border-radius: 6px; background: #fff; }
+.raid-calculator-phase-row.invalid { border-color: rgba(218,66,91,.48); background: #fff6f7; }
+.raid-calculator-phase-index { height: 30px; display: grid; place-items: center; border-radius: 6px; background: #e5f5fc; color: #087eb8; font-size: 12px; font-weight: 950; }
+.raid-calculator-phase-row > .finish, .raid-calculator-phase-row > .retreat { padding: 4px 5px; border-radius: 4px; text-align: center; font-size: 10px; font-weight: 900; }
+.raid-calculator-phase-row > .finish { background: #e7f6ec; color: #268451; }
+.raid-calculator-phase-row > .retreat { background: #fff1e7; color: #b56524; }
+.raid-calculator-phase-row label { min-width: 0; display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px; }
+.raid-calculator-phase-row label > span { font-size: 11px; white-space: nowrap; }
+.raid-calculator-phase-row input { min-width: 0; min-height: 36px; font-family: Consolas, monospace; }
+.raid-calculator-phase-conversion { min-width: 0; display: grid; gap: 2px; }
+.raid-calculator-phase-conversion small { color: #8299aa; font-size: 9px; font-weight: 800; }
+.raid-calculator-phase-conversion strong { overflow: hidden; color: #31566e; font: 850 12px/1.2 Consolas, monospace; text-overflow: ellipsis; white-space: nowrap; }
+.raid-calculator-delete { width: 34px; height: 34px; display: grid; place-items: center; padding: 0; border-radius: 5px; background: #fff1f3; color: #d33d58; }
+.raid-calculator-add { width: 100%; min-height: 38px; margin-top: 8px; display: flex; align-items: center; justify-content: center; gap: 6px; border: 1px dashed rgba(22,143,202,.48); border-radius: 6px; background: #edf9fe; color: #087fb9; font-weight: 900; }
+.raid-calculator-input-help, .raid-calculator-note, .raid-calculator-error { margin: 9px 0 0; color: #738c9e; font-size: 10px; font-weight: 700; line-height: 1.55; }
+.raid-calculator-input-help code { color: #22536e; }
+.raid-calculator-error { color: #d13b55; }
+.raid-calculator-reverse > label { max-width: 420px; }
+.raid-calculator-reverse-result { max-width: 420px; min-height: 76px; margin-top: 12px; display: flex; align-items: center; gap: 12px; padding: 12px; border-left: 3px solid #17a1d7; background: #edf8fd; color: #0b7fb8; }
+.raid-calculator-reverse-result div { display: grid; gap: 3px; }
+.raid-calculator-reverse-result small { color: #6e8ba0; font-weight: 800; }
+.raid-calculator-reverse-result strong { font: 900 22px/1 Consolas, monospace; }
+.raid-calculator-result { position: sticky; top: 0; overflow: hidden; padding: 0; }
+.raid-calculator-result-head { min-height: 48px; display: flex; align-items: center; justify-content: space-between; padding: 0 15px; border-bottom: 1px solid rgba(79,144,184,.2); color: #33556c; font-weight: 900; }
+.raid-calculator-result-head button { min-height: 30px; display: inline-flex; align-items: center; gap: 5px; padding: 0 8px; border-radius: 5px; background: #e8f6fc; color: #087db9; font-size: 11px; font-weight: 900; }
+.raid-calculator-score { display: grid; gap: 6px; padding: 22px 16px 18px; border-bottom: 1px solid rgba(79,144,184,.2); background: #163c53; color: #fff; }
+.raid-calculator-score small { color: #9ed8ef; font-weight: 850; }
+.raid-calculator-score strong { overflow-wrap: anywhere; font: 950 34px/1 Consolas, monospace; }
+.raid-calculator-score span { color: #c5e5f2; font-size: 11px; font-weight: 800; }
+.raid-calculator-score.reverse strong { font-size: 28px; }
+.raid-calculator-summary { margin: 0; padding: 9px 15px; }
+.raid-calculator-summary div { min-height: 35px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid rgba(77,137,175,.14); }
+.raid-calculator-summary div:last-child { border-bottom: 0; }
+.raid-calculator-summary dt { color: #708b9f; font-size: 11px; font-weight: 800; }
+.raid-calculator-summary dd { margin: 0; color: #24475f; font: 850 12px/1 Consolas, monospace; }
+.raid-calculator-breakdown { display: grid; gap: 6px; margin: 0 15px 14px; padding: 11px; border-radius: 6px; background: #eef7fb; }
+.raid-calculator-breakdown > strong { color: #48677c; font-size: 11px; }
+.raid-calculator-breakdown div { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: #6e8799; font-size: 10px; }
+.raid-calculator-breakdown b { color: #2b536b; font-family: Consolas, monospace; }
+.raid-calculator-note { margin: 0; padding: 0 15px 15px; }
+
+@media (max-width: 980px) {
+  .raid-calculator-workspace { grid-template-columns: 1fr; }
+  .raid-calculator-result { position: static; }
+}
+@media (max-width: 680px) {
+  .raid-calculator-header { align-items: flex-start; }
+  .raid-calculator-title p { display: none; }
+  .raid-calculator-title h1 { font-size: 20px; }
+  .raid-calculator-icon { width: 42px; height: 42px; }
+  .raid-calculator-mode { width: 100%; }
+  .raid-calculator-field-grid { grid-template-columns: 1fr; }
+  .raid-calculator-section-heading { align-items: stretch; flex-direction: column; }
+  .raid-calculator-segments { grid-template-columns: 1fr 1fr; }
+  .raid-calculator-phase-row { grid-template-columns: 36px 43px minmax(0, 1fr) 34px; }
+  .raid-calculator-phase-conversion { grid-column: 3; }
+  .raid-calculator-delete { grid-column: 4; grid-row: 1; }
+  .raid-calculator-phase-row label { grid-template-columns: 1fr; gap: 3px; }
+}

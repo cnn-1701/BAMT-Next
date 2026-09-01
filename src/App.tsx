@@ -1,5 +1,5 @@
 ﻿import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { Archive, BookOpen, Code2, CalendarDays, ChevronRight, Crosshair, FileDown, FileUp, FolderOpen, Hand, Home, Keyboard, LetterText, ListChecks, Menu, MousePointerClick, PanelLeftClose, PanelLeftOpen, Play, Plus, Save, Settings, Shuffle, Square, Trash2, Zap } from "lucide-react";
+import { Archive, BookOpen, Calculator, Code2, CalendarDays, ChevronRight, Crosshair, FileDown, FileUp, FolderOpen, Hand, Home, Keyboard, LetterText, ListChecks, Menu, MousePointerClick, PanelLeftClose, PanelLeftOpen, Play, Plus, Save, Settings, Shuffle, Square, Trash2, Zap } from "lucide-react";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import {
   calculateSkillSlots,
@@ -26,6 +26,7 @@ import { hotkeyLabel, keyEventToHotkey, mouseEventToHotkey } from "./hotkeys";
 import { ProjectManual } from "./ProjectManual";
 import { AhkConsole } from "./AhkConsole";
 import { TimelinePlanner } from "./TimelinePlanner";
+import { RaidScoreCalculator } from "./RaidScoreCalculator";
 import { DSL_COMMAND_REFERENCE, DSL_EXAMPLES, formatDsl, getDslCompletions, parseDsl, type DslCompletion } from "./dsl";
 import type { BackendEvent, BackendStatus, MacroAction, MacroConfig, MacroType } from "./types";
 import blueArchiveLogo from "./assets/blue-archive-logo-jp.svg";
@@ -584,6 +585,7 @@ export function App() {
           <button className={activeSection === "home" ? "nav-active" : ""} onClick={() => jumpTo("home")}><Home size={18} />宏控制台</button>
           <button className={activeSection === "converter" ? "nav-active" : ""} onClick={() => jumpTo("converter")}><Crosshair size={18} />点位转换器</button>
           <button className={activeSection === "timeline" ? "nav-active" : ""} onClick={() => jumpTo("timeline")}><CalendarDays size={18} />排轴编辑器</button>
+          <button className={activeSection === "raid-score" ? "nav-active" : ""} onClick={() => jumpTo("raid-score")}><Calculator size={18} />总力战计算器</button>
           <button className={activeSection === "ahk" ? "nav-active" : ""} onClick={() => jumpTo("ahk")}><Code2 size={18} />AHK 解释器</button>
           <button onClick={() => setManualOpen(true)}><BookOpen size={18} />使用说明书</button>
         </nav>
@@ -778,6 +780,7 @@ export function App() {
 
 
         {activeSection === "timeline" && <TimelinePlanner api={api} pushLog={pushLog} />}
+        {activeSection === "raid-score" && <RaidScoreCalculator />}
         {activeSection === "ahk" && <AhkConsole api={api} pushLog={pushLog} />}
       </section>
 

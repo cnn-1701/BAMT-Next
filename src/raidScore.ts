@@ -15,6 +15,13 @@ export type RaidScoreSettings = {
   difficulty: RaidDifficulty;
 };
 
+export type RaidScoreBreakdown = {
+  difficultyScore: number;
+  hpScore: number;
+  timeScore: number;
+  total: number;
+};
+
 type RaidDifficultyData = {
   difficultyScore: number;
   hpScore: Record<RaidDuration, number>;
@@ -57,10 +64,30 @@ export function normalizeRaidScoreSettings(raw?: Partial<RaidScoreSettings>): Ra
 }
 
 export function calculateRaidScore(clearTimeSeconds: number, settings: RaidScoreSettings) {
+  return calculateRaidScoreBreakdown(clearTimeSeconds, settings)?.total ?? null;
+}
+
+export function calculateRaidScoreBreakdown(clearTimeSeconds: number, settings: RaidScoreSettings): RaidScoreBreakdown | null {
   if (!Number.isFinite(clearTimeSeconds) || clearTimeSeconds < 0 || clearTimeSeconds > 3600) return null;
   const normalized = normalizeRaidScoreSettings(settings);
   const data = RAID_DIFFICULTY_DATA[normalized.difficulty];
-  return data.difficultyScore + data.hpScore[normalized.duration] + data.timeScoreMultiplier * (3600 - clearTimeSeconds);
+  const hpScore = data.hpScore[normalized.duration];
+  const timeScore = data.timeScoreMultiplier * (3600 - clearTimeSeconds);
+  return {
+    difficultyScore: data.difficultyScore,
+    hpScore,
+    timeScore,
+    total: data.difficultyScore + hpScore + timeScore
+  };
+}
+
+export function calculateRaidClearTime(score: number, settings: RaidScoreSettings) {
+  if (!Number.isFinite(score)) return null;
+  const normalized = normalizeRaidScoreSettings(settings);
+  const data = RAID_DIFFICULTY_DATA[normalized.difficulty];
+  const baseScore = data.difficultyScore + data.hpScore[normalized.duration];
+  const clearTimeSeconds = 3600 - (score - baseScore) / data.timeScoreMultiplier;
+  return clearTimeSeconds >= 0 && clearTimeSeconds <= 3600 ? clearTimeSeconds : null;
 }
 
 export function formatRaidElapsed(seconds: number) {
