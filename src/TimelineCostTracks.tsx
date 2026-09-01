@@ -1,4 +1,4 @@
-import { AlertTriangle, Calculator, CheckCircle2, Clock3, Coins, Copy, GripVertical, LockKeyhole, Magnet, Maximize2, Minus, MousePointer2, Plus, RotateCcw, Search, Settings2, Skull, Sparkles, Trash2, Users } from "lucide-react";
+import { AlertTriangle, Calculator, CheckCircle2, Clock3, Coins, Copy, Flag, GripVertical, LockKeyhole, Magnet, Maximize2, Minus, MousePointer2, Plus, RotateCcw, Search, Settings2, Skull, Sparkles, Trash2, Users } from "lucide-react";
 import { useDeferredValue, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { studentDatabase, studentDatabaseMeta, studentDatabaseTimingCoverage, type SkillCostEffect, type SkillTargeting, type StudentDatabaseEntry } from "./studentDatabase";
 
@@ -140,7 +140,7 @@ export type CostTrackEntry = {
   card: string;
   target: string;
   note: string;
-  kind?: "play" | "transition" | "retreat" | "death";
+  kind?: "play" | "transition" | "retreat" | "finish" | "death";
   cardIndex?: number;
   /** Student whose EX definition and timeline lane are shown. The physical card remains cardIndex. */
   skillSourceIndex?: number;
@@ -414,12 +414,14 @@ export function resolveEntrySecond(entry: CostTrackEntry, durationSeconds: numbe
 function entryLabel(entry: CostTrackEntry) {
   if (entry.kind === "transition") return "转场";
   if (entry.kind === "retreat") return "撤退";
+  if (entry.kind === "finish") return "收刀";
   if (entry.kind === "death") return `送人：${entry.card || "未命名"}`;
   return entry.card || "未命名技能";
 }
 
 function eventClass(entry: CostTrackEntry) {
   if (entry.kind === "death") return "death";
+  if (entry.kind === "finish") return "finish";
   if (entry.kind === "transition" || entry.kind === "retreat") return "marker";
   return "play";
 }
@@ -1799,7 +1801,7 @@ export function TimelineCostTracks({
   onStudentBuildsChange: (builds: TimelineStudentBuild[]) => void;
   onRosterSizeChange: (size: number) => void;
   onDeckOrderChange: (selectedCards: number[], deckOrder: number[]) => void;
-  onMarkerCreate: (kind: "transition" | "retreat" | "death", timelineSecond: number, cardIndex?: number) => void;
+  onMarkerCreate: (kind: "transition" | "retreat" | "finish" | "death", timelineSecond: number, cardIndex?: number) => void;
   onEntryDelete: (id: string) => void;
   onTimelineLockChange: (locked: boolean) => void;
 }) {
@@ -2502,6 +2504,7 @@ export function TimelineCostTracks({
             <span>在播放头添加</span>
             <button disabled={timelineLocked} onClick={() => onMarkerCreate("transition", safePlayhead)}>转场</button>
             <button disabled={timelineLocked} onClick={() => onMarkerCreate("retreat", safePlayhead)}>撤退</button>
+            <button className="finish" disabled={timelineLocked} onClick={() => onMarkerCreate("finish", safePlayhead)}><Flag size={15} />收刀</button>
             <select value={deathTargetIndex} onChange={(event) => setDeathTargetIndex(Number(event.target.value))} aria-label="送人目标">
               {Array.from(playheadRuntime.active).map((index) => <option key={index} value={index}>{runtimeCardName(index)}</option>)}
             </select>
@@ -2696,7 +2699,7 @@ export function TimelineCostTracks({
           </div>
           ))}
           <div className="cost-track-lane-row marker-lane">
-            <div className="cost-track-lane-label"><strong>轴事件</strong><small>转场 / 撤退 / 送人</small></div>
+            <div className="cost-track-lane-label"><strong>轴事件</strong><small>转场 / 撤退 / 收刀 / 送人</small></div>
             <div className="cost-track-lane-surface" onPointerDown={seekFromPointer}>
               <div className="cost-track-playhead" style={{ left: `${safePlayhead / duration * 100}%` }} />
               {timedEntries.filter(({ entry }) => Boolean(entry.kind && entry.kind !== "play")).map(({ entry, second }) => <button key={entry.id} className={`cost-track-clip ${eventClass(entry)}`} style={{ left: `${second / duration * 100}%`, width: "88px" }} onClick={() => focusEntry(entry, second)} onPointerDown={(event) => beginDrag(event, entry)}><GripVertical size={13} /><span>{entryLabel(entry)}</span><small>{formatCountdown(duration - second)}</small></button>)}

@@ -15,6 +15,14 @@ import {
   inspectCostTrackEntryAvailableCost
 } from "./TimelineCostTracks";
 import type { MacroApi } from "./types";
+import {
+  calculateRaidScore,
+  defaultRaidScoreSettings,
+  formatRaidElapsed,
+  normalizeRaidScoreSettings,
+  raidDifficulties,
+  type RaidScoreSettings
+} from "./raidScore";
 
 type TriggerType = "time" | "cost" | "chain";
 type PlayMode = "normal" | "lock" | "copy";
@@ -26,7 +34,7 @@ interface TimelineEntry {
   card: string;
   target: string;
   note: string;
-  kind?: "play" | "transition" | "retreat" | "death";
+  kind?: "play" | "transition" | "retreat" | "finish" | "death";
   cardIndex?: number;
   skillSourceIndex?: number;
   playMode?: PlayMode;
@@ -303,6 +311,7 @@ function formatCardPart(entry: TimelineEntry) {
 function formatEntry(entry: TimelineEntry) {
   if (entry.kind === "transition") return "---转场";
   if (entry.kind === "retreat") return "---撤退";
+  if (entry.kind === "finish") return "---收刀";
   if (entry.kind === "death") return "---送人：" + entry.card;
   const trigger = entry.triggerValue.trim() || (entry.triggerType === "chain" ? "" : "最速");
   return trigger ? trigger + "\t" + formatCardPart(entry) : formatCardPart(entry);
@@ -386,6 +395,50 @@ function formatTimelineText(title: string, phases: PhaseState[]) {
   return [title, "", teamBlock, orderBlock, "", trainingBlock, "", refsBlock, "", bodyBlock, ""].filter((part) => part !== "").join("\n");
 }
 
+type RaidSettlementSegment = {
+  phaseIndex: number;
+  phaseTitle: string;
+  kind: "retreat" | "finish";
+  elapsedSeconds: number;
+};
+
+function buildRaidSettlement(phases: PhaseState[], settings: RaidScoreSettings) {
+  const segments: RaidSettlementSegment[] = [];
+  const warnings: string[] = [];
+  let finished = false;
+
+  for (let phaseIndex = 0; phaseIndex < phases.length && !finished; phaseIndex += 1) {
+    const phase = phases[phaseIndex];
+    const duration = normalizeCostTrackSettings(phase.costTrackSettings).durationSeconds;
+    const terminals = phase.entries
+      .filter((entry) => entry.kind === "retreat" || entry.kind === "finish")
+      .map((entry) => ({ entry, second: resolveEntrySecond(entry, duration) }))
+      .filter((item): item is { entry: TimelineEntry & { kind: "retreat" | "finish" }; second: number } => item.second !== null)
+      .sort((left, right) => left.second - right.second);
+
+    if (terminals.length === 0) {
+      if (phases.slice(phaseIndex + 1).some((next) => next.entries.some((entry) => entry.kind === "retreat" || entry.kind === "finish"))) {
+        warnings.push(`${phase.title} 尚未标记撤退或收刀`);
+      }
+      continue;
+    }
+
+    const terminal = terminals[0];
+    segments.push({ phaseIndex, phaseTitle: phase.title, kind: terminal.entry.kind, elapsedSeconds: terminal.second });
+    if (terminals.length > 1) warnings.push(`${phase.title} 有多个终止事件，仅采用最早的 ${terminal.entry.kind === "finish" ? "收刀" : "撤退"}`);
+    finished = terminal.entry.kind === "finish";
+  }
+
+  const totalElapsedSeconds = segments.reduce((sum, segment) => sum + segment.elapsedSeconds, 0);
+  return {
+    segments,
+    warnings,
+    finished,
+    totalElapsedSeconds,
+    score: finished ? calculateRaidScore(totalElapsedSeconds, settings) : null
+  };
+}
+
 function download(filename: string, text: string, type = "text/plain") {
   const blob = new Blob([text], { type });
   const url = URL.createObjectURL(blob);
@@ -405,6 +458,7 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
   const [timelineViewMode, setTimelineViewMode] = useState<"editor" | "tracks">("editor");
   const [clipPhases, setClipPhases] = useState<PhaseState[]>([createPhase("P1", defaultStudents)]);
   const [activeClipPhaseIndex, setActiveClipPhaseIndex] = useState(0);
+  const [raidScoreSettings, setRaidScoreSettings] = useState<RaidScoreSettings>(defaultRaidScoreSettings);
   const [saveState, setSaveState] = useState("等待自动保存");
   const autoSaveReady = useRef(false);
 
@@ -449,9 +503,10 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
       });
     return { ...phase, entries };
   })), [clipPhases, title]);
+  const raidSettlement = useMemo(() => buildRaidSettlement(clipPhases, raidScoreSettings), [clipPhases, raidScoreSettings]);
   const activeTimelineText = timelineViewMode === "tracks" ? clipTimelineText : timelineText;
   const timelinePayload = useMemo(() => ({ schema: "bamt.timeline.v1", title, fileName: timelineFileName, phases, activePhaseIndex, updatedAt: new Date().toISOString() }), [activePhaseIndex, phases, timelineFileName, title]);
-  const clipTimelinePayload = useMemo(() => ({ schema: "bamt.clip-timeline.v1", title, sourceFileName: timelineFileName, phases: clipPhases, activePhaseIndex: activeClipPhaseIndex, updatedAt: new Date().toISOString() }), [activeClipPhaseIndex, clipPhases, timelineFileName, title]);
+  const clipTimelinePayload = useMemo(() => ({ schema: "bamt.clip-timeline.v1", title, sourceFileName: timelineFileName, phases: clipPhases, activePhaseIndex: activeClipPhaseIndex, raidScoreSettings, updatedAt: new Date().toISOString() }), [activeClipPhaseIndex, clipPhases, raidScoreSettings, timelineFileName, title]);
 
   useEffect(() => {
     if (!autoSaveReady.current) {
@@ -528,9 +583,17 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
       ? data.phases.map((phase: Partial<PhaseState>, index: number) => normalizePhase(phase, index))
       : [createPhase("P1", defaultStudents)];
     setTitle(String(data.title || file.name.replace(/\.json$/i, "") || "总力战轴"));
-    const nextFileName = String(data.fileName || file.name.replace(/\.json$/i, "") || data.title || "总力战轴");
+    const nextFileName = String(data.fileName || file.name.replace(/\.clip\.json$/i, "").replace(/\.json$/i, "") || data.title || "总力战轴");
     setTimelineFileName(nextFileName);
     setDraftTimelineFileName(nextFileName);
+    if (data.schema === "bamt.clip-timeline.v1") {
+      setClipPhases(importedPhases);
+      setActiveClipPhaseIndex(Math.max(0, Math.min(Number(data.activePhaseIndex || 0), importedPhases.length - 1)));
+      setRaidScoreSettings(normalizeRaidScoreSettings(data.raidScoreSettings));
+      setTimelineViewMode("tracks");
+      pushLog("已打开独立剪辑轴：" + file.name);
+      return;
+    }
     setPhases(importedPhases);
     setActivePhaseIndex(Math.max(0, Math.min(Number(data.activePhaseIndex || 0), importedPhases.length - 1)));
     setTimelineViewMode("editor");
@@ -677,6 +740,14 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
     }));
   }
 
+  function addFinish() {
+    updateActivePhase((phase) => ({
+      ...phase,
+      entries: [...phase.entries, { id: uid("finish"), triggerType: "chain", triggerValue: "", card: "", target: "", note: "", kind: "finish" }]
+    }));
+    pushLog(`已在 ${activePhase.title} 添加收刀事件；转入剪辑轴后请放到理想结束时刻`);
+  }
+
   function changeTraditionalRosterSize(size: number) {
     updateActivePhase((phase) => resizePhaseRoster(phase, size));
     pushLog(`已将 ${activePhase.title} 编成人数调整为 ${size} 人，请重新锁定牌序`);
@@ -794,7 +865,7 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
     updateActiveClipPhase((phase) => ({ ...phase, selectedCards, deckOrder }));
   }
 
-  function createTrackMarker(kind: "transition" | "retreat" | "death", timelineSecond: number, cardIndex?: number) {
+  function createTrackMarker(kind: "transition" | "retreat" | "finish" | "death", timelineSecond: number, cardIndex?: number) {
     updateActiveClipPhase((phase) => ({
       ...phase,
       entries: [...phase.entries, {
@@ -894,9 +965,17 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
           ? data.teams.map((team: Partial<PhaseState>, index: number) => normalizePhase({ ...team, entries: index === 0 && Array.isArray(data.entries) ? data.entries : [] }, index))
           : [createPhase("P1", defaultStudents)];
       setTitle(String(data.title || "总力战轴"));
-      const nextFileName = String(data.fileName || file.name.replace(/\.json$/i, "") || data.title || "总力战轴");
+      const nextFileName = String(data.fileName || file.name.replace(/\.clip\.json$/i, "").replace(/\.json$/i, "") || data.title || "总力战轴");
       setTimelineFileName(nextFileName);
       setDraftTimelineFileName(nextFileName);
+      if (data.schema === "bamt.clip-timeline.v1") {
+        setClipPhases(importedPhases);
+        setActiveClipPhaseIndex(Math.max(0, Math.min(Number(data.activePhaseIndex || 0), importedPhases.length - 1)));
+        setRaidScoreSettings(normalizeRaidScoreSettings(data.raidScoreSettings));
+        setTimelineViewMode("tracks");
+        pushLog("已导入独立剪辑轴 JSON");
+        return;
+      }
       setPhases(importedPhases);
       setActivePhaseIndex(Math.max(0, Math.min(Number(data.activePhaseIndex || 0), importedPhases.length - 1)));
       setTimelineViewMode("editor");
@@ -960,6 +1039,20 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
           <div className="team-tabs clip-phase-tabs">
             {clipPhases.map((phase, index) => <button key={phase.id} className={index === activeClipPhaseIndex ? "active" : ""} onClick={() => setActiveClipPhaseIndex(index)}>{phase.title || `P${index + 1}`}</button>)}
           </div>
+          <section className="raid-score-panel" aria-label="总力战理想分数计算">
+            <div className="raid-score-config">
+              <div><strong>理想出分</strong><span>撤退累计用时，收刀结束并结算全部 P</span></div>
+              <label>难度<select value={raidScoreSettings.difficulty} onChange={(event) => setRaidScoreSettings((current) => normalizeRaidScoreSettings({ ...current, difficulty: event.target.value as RaidScoreSettings["difficulty"] }))}>{raidDifficulties.map((difficulty) => <option key={difficulty}>{difficulty}</option>)}</select></label>
+              <label>Boss 时长<select value={raidScoreSettings.duration} onChange={(event) => setRaidScoreSettings((current) => normalizeRaidScoreSettings({ ...current, duration: Number(event.target.value) as RaidScoreSettings["duration"] }))}><option value={180}>3:00</option><option value={240}>4:00</option><option value={270}>4:30</option></select></label>
+            </div>
+            <div className="raid-score-result">
+              <div className="raid-score-total"><span>{raidSettlement.finished ? "预计分数" : "等待收刀"}</span><strong>{raidSettlement.score === null ? "--" : `${Math.round(raidSettlement.score).toLocaleString("zh-CN")} pt`}</strong><small>总耗时 {formatRaidElapsed(raidSettlement.totalElapsedSeconds)}</small></div>
+              <div className="raid-score-segments">
+                {raidSettlement.segments.length === 0 ? <span className="empty">在各 P 的播放头添加“撤退”或“收刀”</span> : raidSettlement.segments.map((segment) => <span key={`${segment.phaseIndex}-${segment.kind}`} className={segment.kind}><b>{segment.phaseTitle}</b>{segment.kind === "finish" ? "收刀" : "撤退"}<strong>{formatRaidElapsed(segment.elapsedSeconds)}</strong></span>)}
+              </div>
+            </div>
+            {(raidSettlement.warnings.length > 0 || !raidSettlement.finished && raidSettlement.segments.length > 0) && <div className="raid-score-warning">{[...raidSettlement.warnings, ...(!raidSettlement.finished && raidSettlement.segments.length > 0 ? ["尚未标记收刀，当前仅统计已标记的撤退耗时"] : [])].join("；")}</div>}
+          </section>
           <TimelineCostTracks
           phase={activeClipPhase}
           textPreview={clipTimelineText}
@@ -1050,6 +1143,7 @@ export function TimelinePlanner({ api, pushLog }: { api: MacroApi; pushLog: (mes
                 <span>轴事件</span>
                 <button onClick={addTransition}>转场</button>
                 <button onClick={addRetreatPhase}>撤退并进入下一 P</button>
+                <button onClick={addFinish}>收刀</button>
                 <select value={effectiveDeckOrder.includes(activePhase.sendTargetIndex) ? activePhase.sendTargetIndex : effectiveDeckOrder[0] ?? 0} onChange={(event) => patchPhase(activePhaseIndex, { sendTargetIndex: Number(event.target.value) })}>
                   {effectiveDeckOrder.map((index) => <option key={index} value={index}>{displayCardName(index)}</option>)}
                 </select>
